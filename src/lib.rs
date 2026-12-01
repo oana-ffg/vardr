@@ -3,6 +3,8 @@ pub mod bridge;
 pub mod discovery;
 pub mod heartbeat;
 pub mod hosts;
+mod issue_intake;
+mod issue_reporting;
 #[cfg(target_os = "macos")]
 pub mod macos_signing;
 #[cfg(target_os = "macos")]

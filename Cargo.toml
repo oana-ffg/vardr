@@ -15,6 +15,8 @@ chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
 fs2 = "0.4"
+httpdate = "1"
+itoa = "1"
 libc = "0.2"
 minisign-verify = "0.3"
 plist = "1.10"
@@ -23,9 +25,10 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 self-replace = "1"
+sha2 = "0.10"
 tempfile = "3"
 tiny_http = "0.12"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 
 [profile.release]
 lto = "thin"

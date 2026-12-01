@@ -61,6 +61,13 @@ fn dashboard_requires_private_entry_and_rejects_duplicate_runs() {
             .unwrap()
             .contains("HttpOnly; SameSite=Strict")
     );
+    let markup = page.text().unwrap();
+    assert!(markup.contains("<dialog id=\"issue-report\" aria-labelledby=\"issue-title\">"));
+    assert!(markup.contains("Include diagnostic logs"));
+    assert!(markup.contains("https://github.com/oana-ffg/vardr/issues"));
+    assert!(markup.contains("\"project\":\"vardr\""));
+    assert!(markup.contains(&format!("\"appVersion\":\"{}\"", env!("CARGO_PKG_VERSION"))));
+    assert!(markup.contains(include_str!("../src/issue-report.js")));
     assert_eq!(
         client
             .get(format!("{base}/api/jobs"))
@@ -79,7 +86,12 @@ fn dashboard_requires_private_entry_and_rejects_duplicate_runs() {
             .status(),
         403
     );
-    for endpoint in ["/api/hosts", "/api/discover/absent"] {
+    for endpoint in [
+        "/api/hosts",
+        "/api/discover/absent",
+        "/api/issue-report",
+        "/api/issue-report/diagnostics",
+    ] {
         assert_eq!(
             client
                 .get(format!("{base}{endpoint}"))
@@ -166,6 +178,32 @@ fn dashboard_requires_private_entry_and_rejects_duplicate_runs() {
         400
     );
     assert!(post("/api/job", job).status().is_success());
+    let issue_get = |path: &str| {
+        client
+            .get(format!("{base}{path}"))
+            .header("X-Vardr-Token", &token)
+            .header("X-Vardr-Host", "absent")
+            .send()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let preview = issue_get("/api/issue-report/diagnostics");
+    assert!(preview["text"].as_str().unwrap().contains("Jobs: 1 total"));
+    assert!(!preview["text"].as_str().unwrap().contains("UI test"));
+    let mut report = json!({
+        "reportId":uuid::Uuid::new_v4(),"message":"test","includeLogs":true,
+        "previewId":uuid::Uuid::new_v4(),
+    });
+    assert_eq!(
+        post("/api/issue-report", report.clone())
+            .json::<Value>()
+            .unwrap()["error"],
+        "preview_unavailable"
+    );
+    report["previewId"] = preview["previewId"].clone();
+    report["logs"] = "unaudited client text".into();
+    assert_eq!(post("/api/issue-report", report).status(), 400);
     assert!(
         post("/api/run", json!({"id":"ui-test"}))
             .status()

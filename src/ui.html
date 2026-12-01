@@ -4,8 +4,19 @@
 <link rel="icon" type="image/png" href="/assets/vardr.png">
 <style>
 :root{color-scheme:dark;--bg:#101517;--panel:#192124;--line:#303c3f;--ink:#edf3ef;--muted:#a1b4b0;--accent:#bcdf87;--danger:#ffaaa2}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}header,main{max-width:1130px;margin:auto;padding:28px 32px}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line)}.brand{display:flex;align-items:center;gap:10px;font-size:24px;font-weight:750;letter-spacing:-1px}.brand img{display:block;width:40px;height:40px}.muted{color:var(--muted)}h1{font-size:32px;letter-spacing:-1px;margin:4px 0 8px}h2{font-size:18px;margin:0}p{margin:8px 0}.intro{display:flex;justify-content:space-between;align-items:center;margin-bottom:25px}.stats{display:flex;gap:12px;margin:25px 0}.stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px 20px;flex:1}.stat strong{font-size:25px;display:block}.toolbar{display:flex;gap:12px;margin-bottom:20px}input,select,button{font:inherit;color:inherit;background:#11191b;border:1px solid #445558;border-radius:7px;padding:8px 11px}button{cursor:pointer}button:hover{border-color:var(--accent)}button:disabled{opacity:.5;cursor:default}.primary{background:var(--accent);color:#16200d;border-color:var(--accent);font-weight:650}.danger{color:var(--danger);border-color:var(--danger)}#search{flex:1}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:22px;margin:14px 0}.row{display:flex;justify-content:space-between;gap:15px;align-items:flex-start}.tags{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.tag{font-size:12px;border:1px solid var(--line);padding:3px 9px;border-radius:20px;color:var(--muted)}.status{color:var(--accent)}.failed,.timed_out,.interrupted,.dispatch_unknown{color:var(--danger)}.controls{border-top:1px solid var(--line);margin-top:18px;padding-top:16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}.schedule{display:flex;gap:8px;align-items:center;flex-wrap:wrap}input[type=time]{width:115px}.timezone{max-width:210px}.interval{width:90px}label{display:flex;align-items:center;gap:8px}.spacer{flex:1}.feedback{position:sticky;top:8px;background:#352420;border:1px solid #a86b5c;border-radius:8px;padding:12px;margin-bottom:12px}#notice:empty{display:none}code{font:12px ui-monospace,monospace;color:var(--muted)}dialog{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:12px;max-width:900px;width:90vw}dialog::backdrop{background:#0009}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:65vh;overflow:auto;font:12px/1.6 ui-monospace,monospace}.empty{border:1px dashed var(--line);border-radius:12px;padding:30px}.empty code{display:block;margin-top:14px}.service{font-size:13px}.launchd-meta{overflow-wrap:anywhere}.launchd-heading{margin-top:35px}.launchd-heading select{min-width:180px}details{margin-top:12px}summary{cursor:pointer;color:var(--muted)}.foot{margin:25px 0;color:var(--muted);font-size:12px}@media(max-width:650px){header,main{padding:20px}.row,.intro{flex-direction:column}.stats{gap:8px}.stat{padding:12px}.controls{gap:10px}.toolbar{flex-direction:column}}
+.issue-header{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:12px}
+#issue-report{width:min(90vw,600px);max-height:90vh;padding:20px}
+#issue-fields{display:grid;gap:12px;border:0;padding:0;margin:16px 0;min-width:0}
+#issue-fields .issue-field{display:grid;gap:4px}
+#issue-report textarea{font:inherit;color:inherit;background:#11191b;border:1px solid #445558;border-radius:7px;padding:8px 11px;resize:vertical;width:100%}
+#issue-preview{max-height:30vh;border:1px solid var(--line);border-radius:7px;padding:10px;margin:6px 0}
+#issue-error{color:var(--danger)}
+#issue-fallback{margin:12px 0}
+#issue-fallback a{color:var(--accent);padding:4px 0}
+.issue-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#issue-status:empty,#issue-error:empty,#issue-preview-error:empty,#issue-copy-status:empty{margin:0}
 </style></head><body>
-<header><div class="brand"><img src="/assets/vardr.png" width="40" height="40" alt=""> Vardr</div><div class="service" id="service">Local automations</div></header>
+<header><div class="brand"><img src="/assets/vardr.png" width="40" height="40" alt=""> Vardr</div><div class="issue-header"><div class="service" id="service">Local automations</div><button id="report-issue" type="button">Report Issue</button></div></header>
 <main><div class="intro"><div><p class="muted">YOUR AUTOMATIONS</p><h1>Know what’s running.</h1><p class="muted">What it does, when it runs, and what happened last.</p></div><div class="toolbar"><label>Mac <select id="host" aria-label="Automation machine"><option value="local">This Mac</option></select></label><button id="refresh">Refresh</button></div></div>
 <div id="notice" role="alert" class="feedback"></div><div class="stats" id="stats"></div>
 <div class="toolbar"><input id="search" aria-label="Search automations" placeholder="Search names, purposes, projects…"><select id="filter" aria-label="Filter automations"><option value="all">All automations</option><option value="enabled">Enabled</option><option value="paused">Paused / disabled</option><option value="failed">Needs attention</option></select></div>
@@ -16,11 +27,49 @@
 <p class="foot">Vardr’s scheduler runs independently on each Mac. The native Scheduler menu controls this Mac. Remote schedule edits, pause/resume, deletion, and output use SSH; Run now is available through the app or CLI on the target Mac. Existing launchd jobs are read-only here. Calendar times use the selected Mac’s local time. Runtime status is a best-effort launchctl snapshot; it refreshes on request. T3 execution results live in T3.</p></main>
 <dialog id="confirm-remove"><form method="dialog"><h2 id="remove-title"></h2><p class="muted" id="remove-detail"></p><div class="controls"><span class="spacer"></span><button value="cancel" autofocus>Cancel</button><button class="danger" value="delete">Delete</button></div></form></dialog>
 <dialog id="log"><div class="row"><h2>Latest run output</h2><button id="close-log">Close</button></div><pre id="log-text"></pre></dialog>
+<dialog id="issue-report" aria-labelledby="issue-title">
+  <h2 id="issue-title">Report Issue</h2>
+  <p class="muted">The report includes the Vardr version and the dashboard machine’s OS and architecture.</p>
+  <form id="issue-form">
+    <fieldset id="issue-fields">
+      <label class="issue-field">Summary (optional) <input id="issue-summary" maxlength="160" autofocus></label>
+      <label class="issue-field">Description <textarea id="issue-description" rows="5" maxlength="4000" required></textarea></label>
+      <label class="issue-field">Reply email (optional) <input id="issue-reply" type="email" maxlength="254" autocomplete="email"></label>
+      <label><input id="issue-include-logs" type="checkbox" autocomplete="off"> Include diagnostic logs</label>
+      <section id="issue-preview-box" aria-labelledby="issue-preview-title" hidden>
+        <h2 id="issue-preview-title">Diagnostic preview</h2>
+        <p class="muted">This is the exact diagnostic text that will be sent.</p>
+        <p id="issue-preview-error" role="status"></p>
+        <pre id="issue-preview" tabindex="0" aria-labelledby="issue-preview-title" hidden></pre>
+        <button id="issue-reload-preview" type="button" hidden>Refresh diagnostic preview</button>
+      </section>
+    </fieldset>
+    <p id="issue-status" role="status"></p>
+    <p id="issue-error" role="alert" tabindex="-1"></p>
+    <div id="issue-fallback" hidden>
+      <div class="issue-actions">
+        <button id="issue-copy" type="button">Copy Report</button>
+        <button id="issue-copy-logs" type="button" hidden>Copy diagnostics</button>
+        <a href="__VARDR_ISSUE_TRACKER__" target="_blank" rel="noopener noreferrer">Open GitHub Issues</a>
+        <button id="issue-separate" type="button" hidden>Start a separate report</button>
+      </div>
+      <p id="issue-copy-status" role="status"></p>
+      <textarea id="issue-manual-copy" aria-label="Text to copy" rows="4" readonly hidden></textarea>
+    </div>
+    <div class="issue-actions">
+      <button id="issue-close" type="button">Close</button>
+      <button id="issue-cancel" type="button" hidden>Cancel submission</button>
+      <button id="issue-send" class="primary" type="submit" disabled>Submit report</button>
+    </div>
+  </form>
+</dialog>
 <script>
+__VARDR_ISSUE_SCRIPT__
 const token='__VARDR_TOKEN__';history.replaceState(null,'','/');let items=[],discovery=null,discoveryRequest=0,refreshRequest=0,busy=false;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function api(path,body,host=$('host').value){const r=await fetch(path,{method:body?'POST':'GET',headers:{'X-Vardr-Token':token,'X-Vardr-Host':host,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});const v=await r.json();if(!r.ok)throw Error(v.error||'Request failed');return v}
+async function api(path,body,host=$('host').value,{keepalive}={}){const r=await fetch(path,{method:body?'POST':'GET',headers:{'X-Vardr-Token':token,'X-Vardr-Host':host,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined,keepalive});const v=await r.json();if(!r.ok)throw Error(v.error||'Request failed');return v}
+setupIssueReport((path,body,options)=>api(path,body,'local',options),__VARDR_ISSUE_METADATA__);
 function notice(e){$('notice').textContent=e?String(e.message||e):''}
 function clock(t){return t?new Date(t).toLocaleString():'Never run'}
 async function refresh(){const generation=++refreshRequest,host=$('host').value;try{const data=await api('/api/jobs',undefined,host);if(generation!==refreshRequest||host!==$('host').value)return;items=data.jobs;const errors=[...Object.values(data.service?.errors||{}),...Object.values(data.errors||{}),...(data.desktop_updates?.last_error?["App update: "+data.desktop_updates.last_error]:[])];$('service').textContent=(host==='local'?'This Mac':host)+(data.service_running?' · Scheduler running':' · Scheduler stopped');notice(errors.join('\n'));render()}catch(e){if(generation!==refreshRequest||host!==$('host').value)return;items=[];$('service').textContent='Scheduler unavailable';notice(e);render()}}

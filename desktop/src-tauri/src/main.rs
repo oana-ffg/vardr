@@ -15,12 +15,13 @@ use std::{
 use tauri::{
     AppHandle, Manager, RunEvent, WindowEvent,
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
+    webview::NewWindowResponse,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use vardr::{
     migration, process, service,
     store::{Home, Store, resolve_home},
-    ui::Dashboard,
+    ui::{Dashboard, ISSUE_TRACKER_URL},
 };
 
 #[derive(PartialEq)]
@@ -330,6 +331,7 @@ fn main() {
             });
             menus(app.handle())?;
             // Local HTTP remains authenticated; the page receives no Tauri IPC capabilities.
+            let browser_handle = app.handle().clone();
             tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
                 .on_navigation(move |target| {
                     if target.origin() == origin
@@ -344,6 +346,21 @@ fn main() {
                             .spawn();
                     }
                     false
+                })
+                .on_new_window(move |target, _| {
+                    if target.as_str() == ISSUE_TRACKER_URL
+                        && !std::process::Command::new("/usr/bin/open")
+                            .arg(ISSUE_TRACKER_URL)
+                            .status()
+                            .is_ok_and(|status| status.success())
+                    {
+                        browser_handle
+                            .dialog()
+                            .message(format!("Could not open GitHub Issues in your browser.\n\n{ISSUE_TRACKER_URL}"))
+                            .title("Vardr")
+                            .show(|_| {});
+                    }
+                    NewWindowResponse::Deny
                 })
                 .build()?
                 .navigate(url)?;

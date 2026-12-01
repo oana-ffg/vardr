@@ -97,6 +97,8 @@ Discovery displays the executable and selected trigger fields, and omits command
 
 The launchd view is read-only. Vardr-managed jobs on the selected Mac support editing through the dashboard with revision checks. A lost remote edit response is reported as an unknown outcome: refresh before retrying; the request is never automatically retried. Existing launchd jobs stay owned by launchd until an explicit migration. Migrate only triggers and execution settings that Vardr can faithfully represent, preserve a rollback copy, and disable the original schedule before enabling its replacement.
 
+Use **Report Issue** in the dashboard or macOS app to send a description and an optional reply email. Diagnostic sharing starts off. If you enable it, you can review the exact text from the machine running the dashboard before submitting. If submission fails, the form keeps your draft and offers **Copy Report** and **Open GitHub Issues**.
+
 ## CLI for agents
 
 ```sh

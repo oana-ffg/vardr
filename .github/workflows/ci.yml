@@ -44,6 +44,7 @@ jobs:
         with:
           node-version: 24
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: node --test tests/issue-report.test.mjs
       - run: npm ci
         working-directory: desktop
       - run: python3 scripts/prepare-desktop.py

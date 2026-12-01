@@ -1,4 +1,6 @@
 use crate::{
+    issue_intake,
+    issue_reporting::Reporting,
     model::Job,
     process::STOP,
     runner::{self, Workers},
@@ -15,6 +17,8 @@ use std::{
     time::Duration,
 };
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+pub const ISSUE_TRACKER_URL: &str = "https://github.com/oana-ffg/vardr/issues";
 
 /// Bind before opening an app window, so the private URL is ready synchronously.
 pub struct Dashboard {
@@ -52,6 +56,7 @@ impl Dashboard {
             activity,
         } = self;
         let mut workers = Workers::default();
+        let mut reporting = Reporting::default();
         while !STOP.load(Ordering::Relaxed) {
             for (id, result) in workers.reap() {
                 if let Err(e) = result {
@@ -97,7 +102,19 @@ impl Dashboard {
                     );
                     continue;
                 }
-                let html = include_str!("ui.html").replace("__VARDR_TOKEN__", &token);
+                let html = include_str!("ui.html")
+                    .replace("__VARDR_TOKEN__", &token)
+                    .replace("__VARDR_ISSUE_TRACKER__", ISSUE_TRACKER_URL)
+                    .replace(
+                        "__VARDR_ISSUE_METADATA__",
+                        &json!({
+                            "project": issue_intake::PROJECT,
+                            "appVersion": issue_intake::version(),
+                            "os": issue_intake::os(),
+                        })
+                        .to_string(),
+                    )
+                    .replace("__VARDR_ISSUE_SCRIPT__", include_str!("issue-report.js"));
                 respond(request, 200, "text/html; charset=utf-8", html, Some(&token));
                 continue;
             }
@@ -111,7 +128,13 @@ impl Dashboard {
                 );
                 continue;
             }
-            let result = handle(store, &mut request, &mut workers);
+            let result = if path == "/api/issue-report" || path.starts_with("/api/issue-report/") {
+                let mut bytes = Vec::new();
+                read_body(&mut request, &mut bytes, issue_intake::MAX_BODY)
+                    .and_then(|()| reporting.handle(store, request.method(), path, &bytes))
+            } else {
+                handle(store, &mut request, &mut workers)
+            };
             activity.store(workers.tasks.len(), Ordering::Relaxed);
             match result {
                 Ok(value) => respond(request, 200, "application/json", value.to_string(), None),
@@ -209,13 +232,8 @@ fn handle(store: &Store, request: &mut Request, workers: &mut Workers) -> Result
         };
     }
     ensure!(request.method() == &Method::Post, "unknown endpoint");
-    ensure!(
-        header(request, "Content-Type").is_some_and(|v| v.starts_with("application/json")),
-        "JSON content type required"
-    );
     let mut bytes = Vec::new();
-    request.as_reader().take(524_289).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 524_288, "request too large");
+    read_body(request, &mut bytes, 524_288)?;
     if path == "/api/job" {
         let job: Job = serde_json::from_slice(&bytes)?;
         return if host == "local" {
@@ -275,6 +293,20 @@ fn handle(store: &Store, request: &mut Request, workers: &mut Workers) -> Result
         return Ok(json!({"accepted":true}));
     }
     anyhow::bail!("unknown endpoint")
+}
+fn read_body(request: &mut Request, bytes: &mut Vec<u8>, limit: usize) -> Result<()> {
+    if request.method() == &Method::Post {
+        ensure!(
+            header(request, "Content-Type").is_some_and(|v| v.starts_with("application/json")),
+            "JSON content type required"
+        );
+        request
+            .as_reader()
+            .take(limit as u64 + 1)
+            .read_to_end(bytes)?;
+        ensure!(bytes.len() <= limit, "request too large");
+    }
+    Ok(())
 }
 fn respond(
     request: Request,
