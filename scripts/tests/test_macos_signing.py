@@ -1,23 +1,380 @@
 # Credential/archive regressions adapted from Ratatoskr (MIT, Oana Goge).
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
+import plistlib
 import stat
 import sys
 import subprocess
 import tempfile
 import tarfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from macos_signing import (APP, accepted, cleanup_preserving_error, extract_updater,
-                          notarize, pack_updater, remove_notary_container,
+                          notarize, notary_command, pack_updater,
                           remove_keychain, run, security, validate_candidate_archive,
                           verify_publisher as verify)
 
+
+requires_directory_descriptors = unittest.skipUnless(
+    os.open in os.supports_dir_fd, "requires POSIX directory descriptors")
+
+
+class NotaryContainerTests(unittest.TestCase):
+    # The attach response is hdiutil's HFS+ plist shape on macOS 27.0.1.
+    whole = "/dev/disk41"
+    volume = "/dev/disk41s1"
+    dummy_key = b"dummy notarization input"
+    malformed_xml = b'<?xml version="1.0"?><plist><date>invalid</date></plist>'
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.dict(os.environ, {"TMPDIR": str(directory)}))
+        self.local_mount = directory / "mounted-volume"
+        self.local_mount.mkdir()
+        self.key = self.local_mount / "private" / "credential.p8"
+        self.name = "VardrNotary-1a2b3c4d"
+        self.mount = Path("/Volumes") / self.name
+        self.reported_mount = self.mount
+        self.device = None
+        self.mounted = False
+        self.image = None
+        self.ownership = {"GlobalPermissionsEnabled": True}
+        self.reported_device = self.volume
+        self.info_mount = self.mount
+        self.device_id = self.local_mount.stat().st_dev
+        self.attach_error = None
+        self.attach_output = None
+        self.mount_on_attach = True
+        self.eject_failures = 0
+        self.force_unmount_fails = False
+        self.device_after_failed_eject = self.whole
+        self.keep_attached = False
+        self.bad_readback = False
+        self.events = []
+        self.eject_count = 0
+        self.fds = set()
+        self.open_calls = []
+        self.existing_key = False
+        self.open_file = os.open
+        self.close_file = os.close
+        self.stat_file = os.stat
+        self.metadata = {"key_id": "ABCDE12345", "issuer_id": "00000000-0000-0000-0000-000000000000"}
+        stack.enter_context(patch("macos_signing.notary_credentials", return_value=(self.metadata, self.dummy_key)))
+        self.token_hex = stack.enter_context(patch("macos_signing.secrets.token_hex", return_value="1a2b3c4d"))
+        stack.enter_context(patch("macos_signing.subprocess.run", side_effect=self.command))
+        stack.enter_context(patch("macos_signing.os.path.ismount", side_effect=lambda path: self.mounted and path == self.reported_mount))
+        stack.enter_context(patch("macos_signing.os.open", side_effect=self.open_mount_file))
+        stack.enter_context(patch("macos_signing.os.close", side_effect=self.close_mount_file))
+        stack.enter_context(patch("macos_signing.os.stat", side_effect=self.stat_volume_device))
+
+    def open_mount_file(self, path, flags, mode=0o777, *, dir_fd=None):
+        if path == self.mount or dir_fd in self.fds:
+            self.open_calls.append((path, flags, mode))
+            if path == "credential.p8" and self.existing_key:
+                self.key.write_bytes(b"existing file")
+            fd = self.open_file(self.local_mount if path == self.mount else path, flags, mode, dir_fd=dir_fd)
+            self.fds.add(fd)
+            return fd
+        return self.open_file(path, flags, mode, dir_fd=dir_fd)
+
+    def close_mount_file(self, fd):
+        self.fds.discard(fd)
+        self.close_file(fd)
+
+    def stat_volume_device(self, path, *args, **kwargs):
+        if path == self.volume:
+            return SimpleNamespace(st_rdev=self.device_id)
+        return self.stat_file(path, *args, **kwargs)
+
+    def attach_entities(self):
+        return [
+            {"dev-entry": self.volume, "content-hint": "Apple_HFS",
+             "mount-point": str(self.reported_mount), "potentially-mountable": True,
+             "unmapped-content-hint": "48465300-0000-11AA-AA11-00306543ECAC", "volume-kind": "hfs"},
+            {"dev-entry": self.whole, "content-hint": "GUID_partition_scheme",
+             "potentially-mountable": False, "unmapped-content-hint": "GUID_partition_scheme"},
+        ]
+
+    def image_info(self):
+        # A separate image of the same basename must never be ejected.
+        other = {"image-path": str(self.image.parent.parent / "other" / self.image.name),
+                 "system-entities": [{"dev-entry": "/dev/disk999", "content-hint": "GUID_partition_scheme"}]}
+        if self.device is None:
+            return plistlib.dumps({"images": [other]})
+        entities = [{"dev-entry": self.device, "content-hint": "GUID_partition_scheme"},
+                    {"dev-entry": self.volume, "content-hint": "48465300-0000-11AA-AA11-00306543ECAC"}]
+        if self.mounted:
+            entities[1]["mount-point"] = str(self.info_mount)
+        # Match the canonical path even when the reported path contains "..".
+        image = self.image.parent / ".." / self.image.parent.name / self.image.name
+        return plistlib.dumps({"images": [other, {"image-path": str(image), "system-entities": entities}]})
+
+    def command(self, argv, **kwargs):
+        self.events.append(tuple(argv))
+        tool, *args = argv
+        output = b""
+        exit_code = 0
+        if tool == "xcrun":
+            self.assertEqual(args, ["--find", "notarytool"])
+            output = b"/mock/notarytool"
+        elif tool == "/usr/bin/hdiutil" and args[0] == "create":
+            self.image = Path(args[-1])
+            self.image.write_bytes(b"encrypted image fixture")
+        elif tool == "/usr/bin/hdiutil" and args[0] == "attach":
+            self.device, self.mounted = self.whole, self.mount_on_attach
+            if self.attach_error:
+                raise self.attach_error
+            output = self.attach_output if self.attach_output is not None else plistlib.dumps(
+                {"system-entities": self.attach_entities()})
+        elif tool == "/usr/bin/hdiutil" and args == ["info", "-plist"]:
+            output = self.malformed_xml if self.bad_readback and self.eject_count else self.image_info()
+        elif tool == "/usr/sbin/diskutil" and args[:2] == ["info", "-plist"]:
+            output = plistlib.dumps({"DeviceNode": self.reported_device, "MountPoint": str(self.mount),
+                                     **self.ownership})
+        elif tool == "/usr/sbin/diskutil" and args[0] == "eject":
+            self.assertFalse(self.fds, "volume descriptors must close before eject")
+            self.eject_count += 1
+            if self.eject_failures:
+                self.eject_failures -= 1
+                self.device = self.device_after_failed_eject
+                self.mounted = self.device is not None
+                exit_code = 1
+            elif not self.keep_attached:
+                self.device, self.mounted = None, False
+        elif tool == "/usr/sbin/diskutil" and args[:2] == ["unmountDisk", "force"]:
+            self.assertFalse(self.fds, "volume descriptors must close before forced unmount")
+            if self.force_unmount_fails:
+                exit_code = 1
+            else:
+                self.mounted = False
+        elif tool == "/usr/bin/xattr":
+            self.assertTrue((self.local_mount / ".metadata_never_index").is_file())
+            self.assertFalse(self.key.exists())
+        elif tool == "/mock/notarytool":
+            self.assertFalse(self.fds, "volume descriptors must close before notarytool")
+            self.assertEqual(self.key.read_bytes(), self.dummy_key)
+            self.assertEqual(stat.S_IMODE(self.key.stat().st_mode), 0o600)
+            self.assertEqual(Path(args[args.index("--key") + 1]), self.mount / "private" / "credential.p8")
+        else:
+            self.fail(f"Unexpected command: {argv}")
+        return subprocess.CompletedProcess(argv, exit_code, stdout=output, stderr=b"busy" if exit_code else b"")
+
+    def invoke(self):
+        return notary_command("unused-dummy-entry", "submit", "dummy.zip")
+
+    def assert_clean(self):
+        self.assertIsNone(self.device)
+        self.assertFalse(self.mounted)
+        self.assertFalse(self.image.parent.exists())
+        self.assertFalse(self.fds)
+
+    def assert_rejected_and_cleaned(self, message):
+        with self.assertRaisesRegex(ValueError, message):
+            self.invoke()
+        self.assertNotIn("/mock/notarytool", [event[0] for event in self.events])
+        self.assertEqual(self.events[-2], ("/usr/sbin/diskutil", "eject", self.whole))
+        self.assert_clean()
+
+    @requires_directory_descriptors
+    def test_create_and_attach_use_random_label_and_system_mount(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        self.token_hex.assert_called_once_with(4)
+        self.assertEqual(self.events[1], ("/usr/bin/hdiutil", "create", "-size", "64m", "-fs", "HFS+",
+                                          "-layout", "GPTSPUD", "-volname", self.name, "-encryption", "AES-256",
+                                          "-stdinpass", "-type", "UDIF", str(self.image)))
+        self.assertEqual(self.events[2], ("/usr/bin/hdiutil", "attach", "-owners", "on", "-nobrowse",
+                                          "-noautoopen", "-stdinpass", "-plist", str(self.image)))
+        self.assertIn((".metadata_never_index", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600),
+                      self.open_calls)
+        self.assertFalse(self.key.exists())
+        self.assert_clean()
+
+    def test_rejects_noncanonical_mounts(self):
+        for mount in [Path(str(self.mount) + " 1"), Path("/System/Volumes") / self.name]:
+            with self.subTest(mount=mount):
+                self.reported_mount = mount
+                self.assert_rejected_and_cleaned("Unexpected credential volume mount")
+
+    def test_rejects_malformed_or_multi_volume_attach_plists(self):
+        entities = self.attach_entities()
+        extra = {**entities[0], "dev-entry": "/dev/disk41s2", "mount-point": "/Volumes/other"}
+        for output in [b"invalid plist", self.malformed_xml, plistlib.dumps({"system-entities": [42]}),
+                       plistlib.dumps({"system-entities": [*entities, extra]}),
+                       plistlib.dumps({"system-entities": [*entities, entities[1]]})]:
+            with self.subTest(output=output):
+                self.attach_output = output
+                self.assert_rejected_and_cleaned("plist|exactly one")
+
+    def test_rejects_mount_that_does_not_match_exact_image(self):
+        self.info_mount = Path("/Volumes/other")
+        self.assert_rejected_and_cleaned("does not match the attached image")
+
+    def test_rejects_diskutil_device_mismatch(self):
+        self.reported_device = "/dev/disk75s1"
+        self.assert_rejected_and_cleaned("does not match the mounted device")
+
+    @requires_directory_descriptors
+    def test_rejects_mount_descriptor_on_wrong_device(self):
+        self.device_id += 1
+        self.assert_rejected_and_cleaned("mount changed before opening")
+
+    def test_rejects_disabled_or_missing_ownership(self):
+        for ownership in [{"GlobalPermissionsEnabled": False}, {}]:
+            with self.subTest(ownership=ownership):
+                self.ownership = ownership
+                self.assert_rejected_and_cleaned("Ownership is disabled")
+
+    @requires_directory_descriptors
+    def test_rejects_wrong_private_directory_uid_or_mode(self):
+        fstat = os.fstat
+
+        def directory_stat(fd):
+            info = fstat(fd)
+            if self.key.parent.is_dir() and info.st_ino == self.key.parent.stat().st_ino:
+                return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino, st_uid=uid, st_mode=mode)
+            return info
+
+        for uid, mode in [(os.getuid() + 1, stat.S_IFDIR | 0o700), (os.getuid(), stat.S_IFDIR | 0o755)]:
+            with self.subTest(uid=uid, mode=mode), patch("macos_signing.os.fstat", side_effect=directory_stat):
+                self.assert_rejected_and_cleaned("Credential directory is not private")
+                self.assertFalse(self.key.exists())
+                self.key.parent.rmdir()
+
+    @requires_directory_descriptors
+    def test_exclusive_create_never_removes_an_existing_object(self):
+        self.existing_key = True
+        with self.assertRaises(FileExistsError):
+            self.invoke()
+        self.assertEqual(self.key.read_bytes(), b"existing file")
+        self.assert_clean()
+
+    @requires_directory_descriptors
+    def test_partial_key_write_still_removes_created_key(self):
+        fdopen = os.fdopen
+
+        @contextmanager
+        def fail_write(fd, *args, **kwargs):
+            with fdopen(fd, *args, **kwargs) as file:
+                write = file.write
+
+                def incomplete_write(data):
+                    write(data[:4])
+                    raise OSError("test write error")
+
+                with patch.object(file, "write", side_effect=incomplete_write):
+                    yield file
+
+        with patch("macos_signing.os.fdopen", side_effect=fail_write):
+            with self.assertRaisesRegex(OSError, "test write error"):
+                self.invoke()
+        self.assertFalse(self.key.exists())
+        self.assert_clean()
+
+    @requires_directory_descriptors
+    def test_unlink_failure_still_detaches_and_surfaces_the_error(self):
+        unlink = os.unlink
+
+        def fail_key_unlink(path, **kwargs):
+            if path == "credential.p8":
+                raise PermissionError("test unlink error")
+            unlink(path, **kwargs)
+
+        with patch("macos_signing.os.unlink", side_effect=fail_key_unlink):
+            with self.assertRaisesRegex(ValueError, "Could not remove the notary key: test unlink error"):
+                self.invoke()
+        self.assertTrue(self.key.exists())  # The fixture stands in for the encrypted volume.
+        self.assert_clean()
+
+    def test_half_attached_image_is_ejected_without_a_mount_path(self):
+        self.mount_on_attach = False
+        self.attach_output = plistlib.dumps({"system-entities": self.attach_entities()[1:]})
+        self.assert_rejected_and_cleaned("Expected exactly one mounted")
+
+    @requires_directory_descriptors
+    def test_eject_retry_checks_the_exact_image_and_removes_key_first(self):
+        self.eject_failures = 1
+        command = self.command
+
+        def assert_key_removed(argv, **kwargs):
+            if argv[:2] == ["/usr/sbin/diskutil", "eject"]:
+                self.assertFalse(self.key.exists())
+            return command(argv, **kwargs)
+
+        with patch("macos_signing.subprocess.run", side_effect=assert_key_removed):
+            self.assertEqual(self.invoke().returncode, 0)
+        info = ("/usr/bin/hdiutil", "info", "-plist")
+        eject = ("/usr/sbin/diskutil", "eject", self.whole)
+        force = ("/usr/sbin/diskutil", "unmountDisk", "force", self.whole)
+        self.assertEqual(self.events[-7:], [info, eject, info, force, info, eject, info])
+        self.assert_clean()
+
+    @requires_directory_descriptors
+    def test_verified_eject_recovers_from_a_failed_forced_unmount(self):
+        self.eject_failures = 1
+        self.force_unmount_fails = True
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.eject_count, 2)
+        self.assert_clean()
+
+    @requires_directory_descriptors
+    def test_force_retry_skips_a_device_that_no_longer_backs_the_image(self):
+        self.eject_failures = 1
+        self.device_after_failed_eject = None
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertNotIn("unmountDisk", [event[1] for event in self.events])
+        self.assertEqual(self.eject_count, 1)
+        self.assert_clean()
+
+    @requires_directory_descriptors
+    def test_force_retry_skips_a_reassigned_disk_number_and_retains_the_image(self):
+        self.eject_failures = 1
+        self.device_after_failed_eject = "/dev/disk72"
+        with self.assertRaisesRegex(ValueError, "retained credential image"):
+            self.invoke()
+        self.assertNotIn("unmountDisk", [event[1] for event in self.events])
+        self.assertEqual(self.eject_count, 1)
+        self.assertTrue(self.image.is_file())
+        self.assertFalse(self.key.exists())
+
+    @requires_directory_descriptors
+    def test_still_attached_after_force_retains_image(self):
+        self.eject_failures = 1
+        self.keep_attached = True
+        with self.assertRaisesRegex(ValueError, "retained credential image.*credential.dmg"):
+            self.invoke()
+        self.assertIn(("/usr/sbin/diskutil", "unmountDisk", "force", self.whole), self.events)
+        self.assertTrue(self.image.is_file())
+        self.assertFalse(self.key.exists())
+
+    @requires_directory_descriptors
+    def test_unverifiable_detachment_retains_image(self):
+        self.bad_readback = True
+        with self.assertRaisesRegex(ValueError, "retained credential image.*Invalid hdiutil info plist"):
+            self.invoke()
+        self.assertTrue(self.image.is_file())
+
+    def test_attach_timeout_is_redacted_and_still_ejects_the_image(self):
+        self.mount_on_attach = False
+        self.attach_error = subprocess.TimeoutExpired(["hdiutil", "sensitive argument"], 60,
+                                                      output=b"sensitive output", stderr=b"sensitive error")
+        self.assert_rejected_and_cleaned("^hdiutil timed out after 60s$")
+
+    def test_run_timeout_is_passed_to_subprocess_and_diagnostics_are_redacted(self):
+        timeout = subprocess.TimeoutExpired(["tool", "private argument"], 4, output=b"private command output")
+        with patch("macos_signing.subprocess.run", side_effect=timeout) as consumer:
+            with self.assertRaisesRegex(ValueError, "^tool timed out after 4s$") as error:
+                run("/some/path/tool", "private argument", data=b"private input", sensitive=True, timeout=4)
+        self.assertEqual(consumer.call_args.kwargs["timeout"], 4)
+        self.assertTrue(error.exception.__suppress_context__)
 
 
 class LocalPublisherBoundaries(unittest.TestCase):
@@ -131,26 +488,6 @@ class LocalPublisherBoundaries(unittest.TestCase):
             finally:
                 cleanup_preserving_error(fail_cleanup)
 
-
-    def test_notary_key_is_removed_before_detach_and_force_retry(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "owned-container"
-            mount = root / "mounted"
-            mount.mkdir(parents=True)
-            key = mount / "credential.p8"
-            key.write_bytes(b"disposable test input")
-            calls = []
-            def detach(*args):
-                self.assertFalse(key.exists())
-                calls.append(args)
-                if len(calls) == 1:
-                    raise ValueError("mount busy")
-                return b""
-            with patch("macos_signing.run", side_effect=detach), patch("macos_signing.os.path.ismount", side_effect=[True, False]):
-                remove_notary_container(root, mount, key)
-            self.assertEqual(len(calls), 2)
-            self.assertIn("-force", calls[1])
-            self.assertFalse(root.exists())
 
     def test_failed_keychain_deletion_locks_and_preserves_the_container(self):
         with tempfile.TemporaryDirectory() as directory:
