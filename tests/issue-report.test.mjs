@@ -6,6 +6,7 @@ import {runInNewContext} from 'node:vm';
 
 const markup = readFileSync(new URL('../src/ui.html', import.meta.url), 'utf8');
 const script = readFileSync(new URL('../src/issue-report.js', import.meta.url), 'utf8');
+const apiScript = markup.slice(markup.indexOf('async function api('), markup.indexOf('\nsetupIssueReport('));
 const endpoint = '/api/issue-report';
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -35,15 +36,21 @@ function dashboard(t, handle) {
             .map(([attributes, id]) => [id, new Control(attributes)]),
     );
     const control = id => controls.get(id);
+    control('issue-form').reset = () => {
+        for (const id of ['issue-summary', 'issue-description', 'issue-reply']) control(id).value = '';
+        control('issue-include-logs').checked = false;
+    };
     const calls = [];
     const clipboard = [];
     const document = {getElementById: control};
-    const request = async (path, body) => {
+    const fetch = async (path, {body: payload}) => {
+        const body = payload ? JSON.parse(payload) : undefined;
         calls.push({path, body});
-        return handle(path, body);
+        const result = await handle(path, body);
+        return result instanceof Response ? result : Response.json(result);
     };
-    runInNewContext(script + '\nsetupIssueReport(request, metadata);', {
-        document, request,
+    runInNewContext(script + '\n' + apiScript + '\nsetupIssueReport((path, body, options) => api(path, body, "local", options), metadata);', {
+        document, fetch, token: 'test-token',
         metadata: {project: 'vardr', appVersion: '0.5.2', os: 'macos aarch64'},
         window: new EventTarget(),
         crypto: webcrypto,
@@ -223,4 +230,100 @@ test('a report ID conflict requires an explicit separate report to reuse the det
     assert.equal(calls.length, 2);
     assert.notEqual(calls[0].body.reportId, calls[1].body.reportId);
     assert.equal(calls[0].body.message, calls[1].body.message);
+});
+
+test('a duplicate wait follows only the matching draft across a separate successful report', async t => {
+    let starts = 0;
+    const {control, calls} = dashboard(t, path => {
+        if (path === endpoint) {
+            return {state: 'running', attemptId: String(++starts)};
+        }
+        return starts === 1
+            ? {state: 'failed', error: 'duplicate_report', message: 'Identical report already received.', retryAfterSeconds: 30}
+            : {state: 'submitted'};
+    });
+    const submit = async () => {
+        control('issue-form').fire('submit');
+        await flush();
+        t.mock.timers.tick(300);
+        await flush();
+    };
+    const edit = value => {
+        control('issue-description').value = value;
+        control('issue-form').fire('input');
+    };
+    const original = 'The dashboard froze.';
+    control('report-issue').fire('click');
+    edit(original);
+    await submit();
+    assert.equal(control('issue-send').disabled, true);
+
+    edit('Deleting a job failed.');
+    assert.equal(control('issue-send').disabled, false);
+    await submit();
+    assert.equal(control('issue-send').hidden, true);
+    control('issue-close').fire('click');
+
+    control('report-issue').fire('click');
+    edit(original);
+    assert.equal(control('issue-send').disabled, true);
+    assert.equal(control('issue-error').textContent, 'Identical report already received.');
+    assert.equal(control('issue-fallback').hidden, false);
+    t.mock.timers.tick(30_000);
+    assert.equal(control('issue-send').disabled, false);
+    await submit();
+    const [first, different, retried] = calls.filter(call => call.path === endpoint).map(call => call.body);
+    assert.notEqual(first.reportId, different.reportId);
+    assert.deepEqual(retried, first);
+});
+
+test('local HTTP client errors leave the draft eligible for a first submission', async t => {
+    const {control, calls} = dashboard(t, () => {
+        switch (calls.length) {
+            case 1: return Response.json({error: 'The dashboard rejected this JSON.'}, {status: 400});
+            case 2: return new Response('Forbidden', {status: 403});
+            default: throw new TypeError('Fetch failed');
+        }
+    });
+    control('report-issue').fire('click');
+    control('issue-description').value = 'Please help.';
+    for (const expected of ['The dashboard rejected this JSON.', 'Request failed (HTTP 403).']) {
+        control('issue-form').fire('submit');
+        await flush();
+        assert.equal(control('issue-error').textContent, expected);
+        assert.equal(control('issue-send').textContent, 'Submit report');
+        assert.equal(control('issue-send').disabled, false);
+    }
+    control('issue-form').fire('submit');
+    await flush();
+    assert.match(control('issue-error').textContent, /lost the submission response/);
+    assert.equal(control('issue-send').textContent, 'Retry report');
+    assert.equal(new Set(calls.map(call => call.body.reportId)).size, 1);
+});
+
+test('a local HTTP error during polling keeps the original report eligible for retry', async t => {
+    let starts = 0;
+    const {control, calls} = dashboard(t, path => {
+        if (path === endpoint) {
+            return {state: 'running', attemptId: String(++starts)};
+        }
+        return starts === 1
+            ? Response.json({error: 'Missing dashboard token'}, {status: 403})
+            : {state: 'submitted'};
+    });
+    control('report-issue').fire('click');
+    control('issue-description').value = 'Please help.';
+    control('issue-form').fire('submit');
+    await flush();
+    t.mock.timers.tick(300);
+    await flush();
+    assert.match(control('issue-error').textContent, /^Missing dashboard token\. The report outcome is unknown\./);
+    assert.equal(control('issue-send').textContent, 'Retry report');
+    control('issue-form').fire('submit');
+    await flush();
+    t.mock.timers.tick(300);
+    await flush();
+    const [first, retry] = calls.filter(call => call.path === endpoint).map(call => call.body);
+    assert.deepEqual(retry, first);
+    assert.equal(control('issue-send').hidden, true);
 });

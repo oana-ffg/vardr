@@ -63,7 +63,6 @@ fn dashboard_requires_private_entry_and_rejects_duplicate_runs() {
     );
     let markup = page.text().unwrap();
     assert!(markup.contains("<dialog id=\"issue-report\" aria-labelledby=\"issue-title\">"));
-    assert!(markup.contains("Include diagnostic logs"));
     assert!(markup.contains("https://github.com/oana-ffg/vardr/issues"));
     assert!(markup.contains("\"project\":\"vardr\""));
     assert!(markup.contains(&format!("\"appVersion\":\"{}\"", env!("CARGO_PKG_VERSION"))));

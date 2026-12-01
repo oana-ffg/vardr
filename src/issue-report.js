@@ -24,6 +24,7 @@ function setupIssueReport(request, metadata) {
     const cancel = byId('issue-cancel');
     const endpoint = '/api/issue-report';
     const retryWindow = 23 * 60 * 60 * 1000;
+    const sharedCooldownErrors = new Set(['rate_limited', 'report_pending', 'delivery_failed', 'service_unavailable']);
 
     // Keep details and IDs in this page's memory for retry, including when
     // someone closes the dialog or edits and then restores the original text.
@@ -56,11 +57,13 @@ function setupIssueReport(request, metadata) {
         const attempt = attempts.get(detailsKey());
         const validUntil = (attempt?.firstAttempt ?? Infinity) + retryWindow;
         const expired = validUntil <= now;
-        const coolingDown = cooldownUntil > now;
+        const duplicate = attempt?.duplicate?.until > now ? attempt.duplicate : undefined;
+        const retryAt = Math.max(cooldownUntil, duplicate?.until ?? 0);
+        const coolingDown = retryAt > now;
         const blockingError = expired
             ? 'The previous delivery outcome is unknown. Its 23-hour retry window has ended.'
-            : (attempt?.conflict ?? requestError);
-        const retryTime = new Date(cooldownUntil);
+            : (attempt?.conflict ?? duplicate?.message ?? requestError);
+        const retryTime = new Date(retryAt);
         status.textContent = busy
             ? (active?.cancelling ? 'Cancelling if the request has not been sent…' : 'Preparing and sending your report…')
             : submitted
@@ -77,11 +80,12 @@ function setupIssueReport(request, metadata) {
         send.disabled = busy || expired || coolingDown || Boolean(attempt?.conflict)
             || (includeLogs.checked && (!preview || previewInvalid));
         send.textContent = attempt?.firstAttempt === undefined ? 'Submit report' : 'Retry report';
-        fallback.hidden = busy || !(showFallback || expired);
+        fallback.hidden = busy || !(showFallback || expired || duplicate || attempt?.conflict);
         copyLogs.hidden = !includeLogs.checked || !preview;
         separateReport.hidden = !attempt?.conflict || expired;
         const nextUpdate = Math.min(
-            coolingDown ? cooldownUntil : Infinity,
+            duplicate?.until ?? Infinity,
+            cooldownUntil > now ? cooldownUntil : Infinity,
             validUntil > now ? validUntil : Infinity,
         );
         if (dialog.open && Number.isFinite(nextUpdate)) {
@@ -143,7 +147,8 @@ function setupIssueReport(request, metadata) {
             description.focus();
             return;
         }
-        const attempt = getAttempt(detailsKey(draft));
+        const key = detailsKey(draft);
+        const attempt = getAttempt(key);
         const firstAttempt = Date.now();
         const previousAttempt = attempt.firstAttempt;
         preparing = true;
@@ -167,6 +172,7 @@ function setupIssueReport(request, metadata) {
             }
             if (result.state === 'submitted') {
                 submitted = true;
+                attempts.delete(key);
                 showFallback = false;
             } else if (result.state === 'cancelled') {
                 attempt.firstAttempt = previousAttempt;
@@ -182,12 +188,24 @@ function setupIssueReport(request, metadata) {
                 }
                 if (result.retryAfterSeconds > 0) {
                     const deadline = Math.min(Date.now() + 1000 * result.retryAfterSeconds, 8.64e15);
-                    cooldownUntil = Math.max(cooldownUntil, deadline);
+                    if (sharedCooldownErrors.has(result.error)) {
+                        cooldownUntil = Math.max(cooldownUntil, deadline);
+                    } else if (result.error === 'duplicate_report') {
+                        attempt.duplicate = {until: deadline, message: result.message};
+                    }
                 }
             }
-        } catch {
-            attempt.firstAttempt ??= firstAttempt;
-            requestError = 'The dashboard lost the submission response. Retry with the same details to check whether the report was received.';
+        } catch (failure) {
+            if (failure?.status >= 400 && failure.status < 500) {
+                requestError = failure.message;
+                if (active) {
+                    if (!/[.!?]$/.test(requestError)) requestError += '.';
+                    requestError += ' The report outcome is unknown. Retry with the same details to check whether it was received.';
+                }
+            } else {
+                attempt.firstAttempt ??= firstAttempt;
+                requestError = 'The dashboard lost the submission response. Retry with the same details to check whether the report was received.';
+            }
             showFallback = true;
         } finally {
             preparing = false;
@@ -227,7 +245,6 @@ function setupIssueReport(request, metadata) {
             preview = undefined;
             previewBox.hidden = true;
             requestError = '';
-            attempts.clear();
         }
         manualCopy.hidden = true;
         copyStatus.textContent = '';

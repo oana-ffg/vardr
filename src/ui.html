@@ -38,7 +38,7 @@
       <label><input id="issue-include-logs" type="checkbox" autocomplete="off"> Include diagnostic logs</label>
       <section id="issue-preview-box" aria-labelledby="issue-preview-title" hidden>
         <h2 id="issue-preview-title">Diagnostic preview</h2>
-        <p class="muted">This is the exact diagnostic text that will be sent.</p>
+        <p class="muted">This is the exact diagnostic text that will be sent. Turn off “Include diagnostic logs” to omit all diagnostics below.</p>
         <p id="issue-preview-error" role="status"></p>
         <pre id="issue-preview" tabindex="0" aria-labelledby="issue-preview-title" hidden></pre>
         <button id="issue-reload-preview" type="button" hidden>Refresh diagnostic preview</button>
@@ -50,9 +50,10 @@
       <div class="issue-actions">
         <button id="issue-copy" type="button">Copy Report</button>
         <button id="issue-copy-logs" type="button" hidden>Copy diagnostics</button>
-        <a href="__VARDR_ISSUE_TRACKER__" target="_blank" rel="noopener noreferrer">Open GitHub Issues</a>
+        <a href="__VARDR_ISSUE_TRACKER__" target="_blank" rel="noopener noreferrer" aria-describedby="issue-public-note">Open Public GitHub Issues</a>
         <button id="issue-separate" type="button" hidden>Start a separate report</button>
       </div>
+      <p id="issue-public-note" class="muted">Anything you post on GitHub Issues is publicly visible.</p>
       <p id="issue-copy-status" role="status"></p>
       <textarea id="issue-manual-copy" aria-label="Text to copy" rows="4" readonly hidden></textarea>
     </div>
@@ -68,7 +69,21 @@ __VARDR_ISSUE_SCRIPT__
 const token='__VARDR_TOKEN__';history.replaceState(null,'','/');let items=[],discovery=null,discoveryRequest=0,refreshRequest=0,busy=false;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function api(path,body,host=$('host').value,{keepalive}={}){const r=await fetch(path,{method:body?'POST':'GET',headers:{'X-Vardr-Token':token,'X-Vardr-Host':host,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined,keepalive});const v=await r.json();if(!r.ok)throw Error(v.error||'Request failed');return v}
+async function api(path, body, host = $('host').value, {keepalive} = {}) {
+    const response = await fetch(path, {
+        method: body ? 'POST' : 'GET',
+        headers: {'X-Vardr-Token': token, 'X-Vardr-Host': host, ...(body ? {'Content-Type': 'application/json'} : {})},
+        body: body ? JSON.stringify(body) : undefined,
+        keepalive,
+    });
+    if (!response.ok) {
+        const payload = await response.json().catch(() => null);
+        throw Object.assign(new Error(payload?.error || `Request failed (HTTP ${response.status}).`), {
+            status: response.status,
+        });
+    }
+    return response.json();
+}
 setupIssueReport((path,body,options)=>api(path,body,'local',options),__VARDR_ISSUE_METADATA__);
 function notice(e){$('notice').textContent=e?String(e.message||e):''}
 function clock(t){return t?new Date(t).toLocaleString():'Never run'}

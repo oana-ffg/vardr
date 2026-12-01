@@ -11,6 +11,7 @@ pub(crate) const PROJECT: &str = "vardr";
 pub(crate) const MAX_BODY: usize = 65_536;
 pub(crate) const MAX_LOGS: usize = 50_000;
 const CHALLENGE_LIFETIME: Duration = Duration::from_secs(5 * 60);
+const CHALLENGE_FALLBACK_BUDGET: Duration = Duration::from_secs(270);
 
 pub(crate) fn version() -> &'static str {
     let version = env!("CARGO_PKG_VERSION");
@@ -166,7 +167,7 @@ pub(crate) enum Status {
 pub(crate) struct Failure {
     error: &'static str,
     message: &'static str,
-    pub retry_after_seconds: u64,
+    retry_after_seconds: u64,
 }
 
 impl Failure {
@@ -180,6 +181,15 @@ impl Failure {
             message,
             retry_after_seconds,
         }
+    }
+
+    pub(crate) fn shared_retry_delay(&self) -> Option<(&'static str, u64)> {
+        (self.retry_after_seconds > 0
+            && matches!(
+                self.error,
+                "rate_limited" | "report_pending" | "delivery_failed" | "service_unavailable"
+            ))
+        .then_some((self.error, self.retry_after_seconds))
     }
 }
 
@@ -350,7 +360,7 @@ impl Intake {
             let (status, retry_after, receipt) = read_response(response);
             return Err(failure(status, retry_after, &receipt));
         }
-        let server_time = DateTime::<Utc>::from(response_time(&response));
+        let server_time = response_date(&response).map(DateTime::<Utc>::from);
         let invalid_challenge = || {
             Failure::new(
                 "invalid_challenge",
@@ -380,10 +390,12 @@ impl Intake {
         }
         // Anchor the service's wall-clock expiry to the start of our request.
         // This leaves room for network time and avoids client clock skew.
-        let remaining = (challenge.expires_at - server_time)
-            .to_std()
-            .unwrap_or_default()
-            .min(CHALLENGE_LIFETIME);
+        let remaining = server_time.map_or(CHALLENGE_FALLBACK_BUDGET, |server_time| {
+            (challenge.expires_at - server_time)
+                .to_std()
+                .unwrap_or_default()
+                .min(CHALLENGE_LIFETIME)
+        });
         Ok(Challenge {
             token: challenge.token,
             difficulty: challenge.difficulty,
@@ -409,12 +421,9 @@ fn parse_retry_after(value: &str, now: SystemTime) -> Option<u64> {
     })
 }
 
-fn response_time(response: &Response) -> SystemTime {
-    response
-        .headers()
-        .get(reqwest::header::DATE)
-        .and_then(|header| httpdate::parse_http_date(header.to_str().ok()?).ok())
-        .unwrap_or_else(SystemTime::now)
+fn response_date(response: &Response) -> Option<SystemTime> {
+    let date = response.headers().get(reqwest::header::DATE)?;
+    httpdate::parse_http_date(date.to_str().ok()?).ok()
 }
 
 fn read_response(response: Response) -> (u16, Option<u64>, Receipt) {
@@ -423,7 +432,12 @@ fn read_response(response: Response) -> (u16, Option<u64>, Receipt) {
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|h| h.to_str().ok())
-        .and_then(|value| parse_retry_after(value, response_time(&response)));
+        .and_then(|value| {
+            parse_retry_after(
+                value,
+                response_date(&response).unwrap_or_else(SystemTime::now),
+            )
+        });
     // A proxy can return HTML or truncate the response. HTTP status and
     // Retry-After still carry meaning without a decodable receipt.
     let mut bytes = Vec::new();
@@ -462,7 +476,7 @@ fn failure(status: u16, retry_after: Option<u64>, receipt: &Receipt) -> Failure 
         (413, _) => too_large(),
         (415, _) => Failure::new(
             "unsupported_media_type",
-            "The report service rejected the request format. You can copy the report or open GitHub Issues.",
+            "The report service rejected the request format. You can copy the report or open the public GitHub Issues tracker.",
             0,
         ),
         (429, Some("duplicate_report")) => Failure::new(
@@ -485,7 +499,12 @@ fn failure(status: u16, retry_after: Option<u64>, receipt: &Receipt) -> Failure 
             "The report service is temporarily unavailable. Try again with the same details.",
             wait.unwrap_or(0),
         ),
-        _ => network_error(),
+        (200 | 201, _) => network_error(),
+        _ => Failure::new(
+            "unexpected_response",
+            "The report service returned an unexpected HTTP response. Try again with the same details.",
+            0,
+        ),
     }
 }
 

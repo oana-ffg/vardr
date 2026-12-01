@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::{Value, json};
-use std::thread::{self, JoinHandle};
+use std::{
+    io::Write,
+    thread::{self, JoinHandle},
+};
 use tiny_http::{Header, Method, Server};
 
 fn draft() -> Draft {
@@ -254,6 +257,35 @@ fn challenge_lifetime_uses_service_time_when_the_clocks_disagree() {
 }
 
 #[test]
+fn challenge_without_date_uses_a_fixed_budget_despite_clock_skew() {
+    let server = Server::http(("127.0.0.1", 0)).unwrap();
+    let api = Intake::new(&format!("http://{}", server.server_addr())).unwrap();
+    let worker = thread::spawn(move || {
+        let request = server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.url(), "/v1/challenge");
+        let body = Reply::challenge("without-date", DateTime::from_timestamp(0, 0).unwrap()).body;
+        let body = body.to_string();
+        let mut writer = request.into_writer();
+        write!(
+            writer,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        writer.flush().unwrap();
+    });
+    let started = Instant::now();
+    let challenge = api.challenge().unwrap();
+    let budget = Duration::from_secs(270);
+    assert!(challenge.deadline >= started + budget);
+    assert!(challenge.deadline <= Instant::now() + budget);
+    worker.join().unwrap();
+}
+
+#[test]
 fn stops_after_second_invalid_challenge_and_never_automatically_retries_pending() {
     let report = Report::prepare(draft(), None).unwrap();
     let expiry = Utc::now() + chrono::TimeDelta::minutes(1);
@@ -316,6 +348,7 @@ fn maps_worker_errors_and_honors_retry_after() {
         (415, "unsupported_media_type", None, None, 0),
         (429, "rate_limited", Some(41), Some(10), 41),
         (429, "duplicate_report", None, None, 0),
+        (429, "duplicate_report", Some(41), None, 41),
         (502, "delivery_failed", None, Some(2), 30),
         (502, "delivery_failed", Some(44), None, 44),
         (503, "service_unavailable", None, Some(11), 11),
@@ -328,6 +361,18 @@ fn maps_worker_errors_and_honors_retry_after() {
         };
         let result = failure(status, header, &receipt);
         assert_eq!((result.error, result.retry_after_seconds), (error, seconds));
+        let shared = match error {
+            "rate_limited" | "report_pending" | "delivery_failed" | "service_unavailable" => {
+                Some((error, seconds))
+            }
+            _ => None,
+        };
+        assert_eq!(result.shared_retry_delay(), shared);
+    }
+    for status in [403, 404, 405, 500] {
+        let result = failure(status, Some(41), &Receipt::default());
+        assert_eq!(result.error, "unexpected_response");
+        assert_eq!(result.shared_retry_delay(), None);
     }
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(60);
     assert_eq!(parse_retry_after("19", now), Some(19));

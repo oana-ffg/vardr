@@ -30,7 +30,7 @@ pub(crate) struct Reporting {
     previews: VecDeque<(Uuid, String)>,
     active: Option<Submission>,
     results: VecDeque<(Uuid, Status)>,
-    retry_delay: Option<(Instant, u64)>,
+    retry_delay: Option<(Instant, &'static str, u64)>,
 }
 
 struct Submission {
@@ -112,11 +112,11 @@ impl Reporting {
                 0,
             )))?);
         }
-        if let Some((started, seconds)) = self.retry_delay {
+        if let Some((started, error, seconds)) = self.retry_delay {
             let remaining = seconds.saturating_sub(started.elapsed().as_secs());
             if remaining > 0 {
                 return Ok(serde_json::to_value(Status::Failed(Failure::new(
-                    "retry_delayed",
+                    error,
                     "The report service asked Vardr to wait before starting another submission.",
                     remaining,
                 )))?);
@@ -168,9 +168,9 @@ impl Reporting {
                 ))
             });
             if let Status::Failed(failure) = &status
-                && failure.retry_after_seconds > 0
+                && let Some((error, seconds)) = failure.shared_retry_delay()
             {
-                self.retry_delay = Some((Instant::now(), failure.retry_after_seconds));
+                self.retry_delay = Some((Instant::now(), error, seconds));
             }
             self.results.push_back((id, status));
             if self.results.len() > RETAINED_RESULTS {
@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn diagnostic_preview_contains_only_the_allowlisted_values() {
         let home = tempfile::tempdir().unwrap();
-        let store = Store::open(home.path().join("data")).unwrap();
+        let store = Store::open(home.path().canonicalize().unwrap().join("data")).unwrap();
         let job = store
             .save(
                 serde_json::from_value(json!({
