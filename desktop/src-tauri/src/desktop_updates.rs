@@ -16,7 +16,9 @@ pub fn check(app: AppHandle, manual: bool) {
     if !crate::release_build(&app) {
         return;
     }
-    let state = app.state::<Desktop>();
+    let Some(state) = app.try_state::<Desktop>() else {
+        return;
+    };
     if state.updating.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -30,9 +32,9 @@ pub fn check(app: AppHandle, manual: bool) {
                 .title("Vardr update")
                 .show(|_| {});
         }
-        app.state::<Desktop>()
-            .updating
-            .store(false, Ordering::Relaxed);
+        if let Some(state) = app.try_state::<Desktop>() {
+            state.updating.store(false, Ordering::Relaxed);
+        }
     });
 }
 

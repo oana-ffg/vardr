@@ -222,13 +222,13 @@ fn menus(app: &AppHandle) -> Result<()> {
 }
 
 fn menu_action(app: &AppHandle, id: &str) {
+    let Some(desktop) = app.try_state::<Desktop>() else {
+        return;
+    };
     if id == "updates" {
         desktop_updates::check(app.clone(), true);
         return;
     }
-    let Some(desktop) = app.try_state::<Desktop>() else {
-        return;
-    };
     if id == "data" {
         if let Err(error) = std::process::Command::new("/usr/bin/open")
             .arg(&desktop.store.root)
