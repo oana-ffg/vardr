@@ -1,10 +1,11 @@
 # Apple credential/archive primitives adapted from Ratatoskr (MIT, Oana Goge), reviewed a658212.
 """Local Apple signing; private inputs go from gopass to consumers in memory."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import secrets
 import shlex
@@ -15,14 +16,18 @@ import sys
 import tempfile
 import tarfile
 import zipfile
+from xml.parsers.expat import ExpatError
 
 ROOT = Path(__file__).resolve().parent.parent
 APP = "Vardr.app"
 
 
-def run(*args, data=None, sensitive=False, pass_fds=(), env=None):
-    result = subprocess.run([str(a) for a in args], input=data, capture_output=True,
-                            pass_fds=pass_fds, env=env, cwd=ROOT)
+def run(*args, data=None, sensitive=False, pass_fds=(), env=None, timeout=None):
+    try:
+        result = subprocess.run([str(a) for a in args], input=data, capture_output=True,
+                                pass_fds=pass_fds, env=env, cwd=ROOT, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{Path(args[0]).name} timed out after {timeout}s") from None
     if result.returncode:
         detail = "" if sensitive else result.stderr.decode(errors="replace").strip()
         raise ValueError(f"{Path(args[0]).name} failed (exit {result.returncode})" +
@@ -112,6 +117,7 @@ def signing_identity(certificate, key_entry):
                      "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-inkey", f"/dev/fd/{key_fd}",
                      "-passout", f"fd:{password_fd}", data=pem, sensitive=True,
                      pass_fds=(key_fd, password_fd))
+    # An explicitly configured TMPDIR must be usable.
     root = Path(tempfile.mkdtemp(prefix="vardr-signing-"))
     keychain = root / "publisher.keychain-db"
     try:
@@ -183,27 +189,146 @@ def notary_credentials(entry):
     return value, key
 
 
-def remove_notary_container(root, mount, path):
-    failures = []
+def notary_plist(data, source):
     try:
-        path.unlink(missing_ok=True)
-    except OSError as error:
+        value = plistlib.loads(data)
+    except (AttributeError, ExpatError, IndexError, ValueError):
+        raise ValueError(f"Invalid {source} plist") from None
+    if not isinstance(value, dict):
+        raise ValueError(f"Invalid {source} plist")
+    return value
+
+
+def plist_records(plist, key):
+    records = plist.get(key)
+    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+        raise ValueError(f"Invalid disk image plist field: {key}")
+    return records
+
+
+def attached_image_entities(image):
+    info = notary_plist(run("/usr/bin/hdiutil", "info", "-plist", timeout=30), "hdiutil info")
+    canonical_image = image.resolve()
+    matches = []
+    for entry in plist_records(info, "images"):
+        path = entry.get("image-path")
+        if not isinstance(path, str) or not path:
+            raise ValueError("Invalid backing path in hdiutil info")
+        if Path(path).is_absolute() and Path(path).resolve() == canonical_image:
+            matches.append(entry)
+    if len(matches) > 1:
+        raise ValueError(f"Multiple attachments for credential image: {image}")
+    return plist_records(matches[0], "system-entities") if matches else None
+
+
+def whole_image_device(entities):
+    # The GUID partition scheme identifies the backing disk. The mounted
+    # filesystem may live on a partition or a separate synthesized APFS disk.
+    devices = [entry.get("dev-entry") for entry in entities
+               if entry.get("content-hint") == "GUID_partition_scheme" and "mount-point" not in entry]
+    if (len(devices) != 1 or not isinstance(devices[0], str)
+            or not re.fullmatch(r"/dev/disk[0-9]+", devices[0])):
+        raise ValueError("Cannot identify the credential image's whole disk")
+    return devices[0]
+
+
+def attached_image_device(image):
+    entities = attached_image_entities(image)
+    return whole_image_device(entities) if entities is not None else None
+
+
+def mounted_notary_volume(entities):
+    mounted = [entry for entry in entities if "mount-point" in entry]
+    if len(mounted) != 1:
+        raise ValueError("Expected exactly one mounted credential volume")
+    path = mounted[0]["mount-point"]
+    device = mounted[0].get("dev-entry")
+    if (not isinstance(path, str) or not isinstance(device, str)
+            or not re.fullmatch(r"/dev/disk[0-9]+s[0-9]+", device)):
+        raise ValueError("Invalid credential volume mount or device")
+    return Path(path), device
+
+
+def verify_notary_mount(image, name, mount, volume_device, whole_device):
+    if mount.parent != Path("/Volumes") or mount.name != name or not os.path.ismount(mount):
+        raise ValueError(f"Unexpected credential volume mount: {mount}")
+    entities = attached_image_entities(image)
+    if (entities is None or whole_image_device(entities) != whole_device
+            or mounted_notary_volume(entities) != (mount, volume_device)):
+        raise ValueError("Credential volume does not match the attached image")
+    info = notary_plist(run("/usr/sbin/diskutil", "info", "-plist", mount, timeout=30), "diskutil info")
+    if info.get("DeviceNode") != volume_device or info.get("MountPoint") != str(mount):
+        raise ValueError("Credential volume does not match the mounted device")
+    if info.get("GlobalPermissionsEnabled") is not True:
+        raise ValueError("Ownership is disabled on the credential volume")
+    return os.stat(volume_device).st_rdev
+
+
+def open_notary_directory(stack, path, *, dir_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    stack.callback(os.close, fd)
+    return fd
+
+
+def remove_notary_key(mount, directory):
+    with ExitStack() as stack:
+        mount_fd = open_notary_directory(stack, mount)
+        private_fd = open_notary_directory(stack, "private", dir_fd=mount_fd)
+        current = os.fstat(private_fd)
+        if (current.st_dev, current.st_ino) != (directory.st_dev, directory.st_ino):
+            raise ValueError("Credential directory changed before key removal")
+        os.unlink("credential.p8", dir_fd=private_fd)
+
+
+def eject_notary_image(image):
+    device = attached_image_device(image)
+    failures = []
+    if device is None:
+        return failures
+    try:
+        run("/usr/sbin/diskutil", "eject", device, timeout=30)
+    except (ValueError, OSError) as error:
         failures.append(str(error))
-    if os.path.ismount(mount):
-        try:
-            run("/usr/bin/hdiutil", "detach", mount)
-        except (ValueError, OSError) as error:
+        for args in [("unmountDisk", "force"), ("eject",)]:
             try:
-                run("/usr/bin/hdiutil", "detach", "-force", mount)
-            except (ValueError, OSError) as force_error:
-                failures.append(f"{error}; forced detach also failed: {force_error}")
-    if not os.path.ismount(mount):
+                # A failed eject may have detached the disk anyway. Re-check
+                # the image before using a potentially recycled BSD name.
+                if attached_image_device(image) != device:
+                    break
+            except (ValueError, OSError) as lookup_error:
+                failures.append(str(lookup_error))
+                break
+            try:
+                run("/usr/sbin/diskutil", *args, device, timeout=30)
+            except (ValueError, OSError) as retry_error:
+                failures.append(str(retry_error))
+    return failures
+
+
+def remove_notary_container(root, image, mount, key_directory):
+    failures = []
+    if key_directory is not None:
         try:
-            shutil.rmtree(root)
+            remove_notary_key(mount, key_directory)
+        except (ValueError, OSError) as error:
+            failures.append(f"Could not remove the notary key: {error}")
+    eject_errors = []
+    try:
+        eject_errors = eject_notary_image(image)
+    except (ValueError, OSError) as error:
+        failures.append(f"Could not identify the credential image for eject: {error}")
+    try:
+        if attached_image_device(image) is not None or (mount is not None and os.path.ismount(mount)):
+            raise ValueError("Credential volume is still attached or mounted")
+    except (ValueError, OSError) as error:
+        failures.extend(eject_errors)
+        failures.append(f"Could not verify detachment; retained credential image at {image}: {error}")
+    else:
+        try:
+            image.unlink(missing_ok=True)
+            root.rmdir()
         except OSError as error:
             failures.append(str(error))
-    else:
-        failures.append(f"Credential volume remains mounted: {mount}")
     if failures:
         raise ValueError("; ".join(failures))
 
@@ -211,31 +336,63 @@ def remove_notary_container(root, mount, path):
 def notary_command(entry, *args):
     metadata, key = notary_credentials(entry)
     tool = run("xcrun", "--find", "notarytool").decode().strip()
-    # notarytool rejects both anonymous and named pipes. Its regular-file input
-    # lives only inside a disposable AES-256 image, never on an unencrypted disk.
-    root = Path(tempfile.mkdtemp(prefix="vardr-notary-"))
-    image = root / "credential.dmg"
-    mount = root / "mounted"
-    path = mount / "credential.p8"
+    # notarytool needs a regular file. The key stays on a disposable AES-256
+    # image, including when the backing file is on a noowners filesystem.
+    name = f"VardrNotary-{secrets.token_hex(4)}"
     password = secrets.token_urlsafe(48).encode() + b"\n"
+    # An explicitly configured TMPDIR must be usable.
+    root = Path(tempfile.mkdtemp(prefix="vardr-notary-", dir=os.environ.get("TMPDIR") or None)).absolute()
+    image = root / "credential.dmg"
+    mount = None
+    created_key = False
+    private_stat = None
     try:
-        run("/usr/sbin/diskutil", "image", "create", "blank", "--encrypt", "--stdinpassphrase",
-            "--size", "64m", "--volumeName", "VardrNotary", image, data=password, sensitive=True)
+        # diskutil creates an APFS root owned by root (0755), which an ordinary
+        # user cannot write with ownership enabled. hdiutil's HFS+ image gives
+        # the caller a writable root and lets macOS assign the mount under /Volumes.
+        run("/usr/bin/hdiutil", "create", "-size", "64m", "-fs", "HFS+", "-layout", "GPTSPUD",
+            "-volname", name,
+            "-encryption", "AES-256", "-stdinpass", "-type", "UDIF", image,
+            data=password, sensitive=True, timeout=60)
         image.chmod(0o600)
-        run("/usr/sbin/diskutil", "image", "attach", "--stdinpassphrase", "--nobrowse",
-            "--mountPoint", mount, image, data=password, sensitive=True)
-        if not os.path.ismount(mount):
-            raise ValueError("Encrypted notary volume was not mounted")
-        mount.chmod(0o700)
-        (mount / ".metadata_never_index").touch(mode=0o600)
-        run("/usr/bin/xattr", "-w", "com.apple.metadata:com_apple_backup_excludeItem", "com.apple.backupd", mount)
-        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
-            file.write(key)
+        output = run("/usr/bin/hdiutil", "attach", "-owners", "on", "-nobrowse", "-noautoopen",
+                     "-stdinpass", "-plist", image, data=password, sensitive=True, timeout=60)
+        entities = plist_records(notary_plist(output, "hdiutil attach"), "system-entities")
+        mount, volume_device = mounted_notary_volume(entities)
+        if len(entities) != 2 or not any(
+                entry.get("content-hint") == "Apple_HFS" and entry.get("volume-kind") == "hfs"
+                and entry.get("mount-point") == str(mount) for entry in entities):
+            raise ValueError("Unexpected entities in credential image attach plist")
+        device_id = verify_notary_mount(image, name, mount, volume_device, whole_image_device(entities))
+
+        with ExitStack() as stack:
+            mount_fd = open_notary_directory(stack, mount)
+            if os.fstat(mount_fd).st_dev != device_id:
+                raise ValueError("Credential mount changed before opening its directory")
+            os.mkdir("private", 0o700, dir_fd=mount_fd)
+            private_fd = open_notary_directory(stack, "private", dir_fd=mount_fd)
+            private_stat = os.fstat(private_fd)
+            if (not stat.S_ISDIR(private_stat.st_mode) or private_stat.st_dev != device_id
+                    or private_stat.st_uid != os.getuid() or stat.S_IMODE(private_stat.st_mode) != 0o700):
+                raise ValueError("Credential directory is not private and owned by the current user")
+
+            create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            os.close(os.open(".metadata_never_index", create_flags, 0o600, dir_fd=mount_fd))
+            run("/usr/bin/xattr", "-w", "com.apple.metadata:com_apple_backup_excludeItem",
+                "com.apple.backupd", mount, timeout=30)
+            key_fd = os.open("credential.p8", create_flags, 0o600, dir_fd=private_fd)
+            created_key = True
+            stack.callback(os.close, key_fd)
+            with os.fdopen(key_fd, "wb", closefd=False) as file:
+                file.write(key)
+
+        path = mount / "private" / "credential.p8"
         return subprocess.run([tool, *map(str, args), "--key", str(path),
                                "--key-id", metadata["key_id"], "--issuer", metadata["issuer_id"]],
                               capture_output=True, cwd=ROOT)
     finally:
-        cleanup_preserving_error(lambda: remove_notary_container(root, mount, path))
+        cleanup_preserving_error(lambda: remove_notary_container(
+            root, image, mount, private_stat if created_key else None))
 
 
 def notarize(path, entry, log_path):
