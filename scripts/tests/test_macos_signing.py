@@ -22,6 +22,10 @@ from macos_signing import (APP, accepted, cleanup_preserving_error, extract_upda
                           verify_publisher as verify)
 
 
+requires_directory_descriptors = unittest.skipUnless(
+    os.open in os.supports_dir_fd, "requires POSIX directory descriptors")
+
+
 class NotaryContainerTests(unittest.TestCase):
     # The attach response is hdiutil's HFS+ plist shape on macOS 27.0.1.
     whole = "/dev/disk41"
@@ -180,6 +184,7 @@ class NotaryContainerTests(unittest.TestCase):
         self.assertEqual(self.events[-2], ("/usr/sbin/diskutil", "eject", self.whole))
         self.assert_clean()
 
+    @requires_directory_descriptors
     def test_create_and_attach_use_random_label_and_system_mount(self):
         self.assertEqual(self.invoke().returncode, 0)
         self.token_hex.assert_called_once_with(4)
@@ -217,6 +222,7 @@ class NotaryContainerTests(unittest.TestCase):
         self.reported_device = "/dev/disk75s1"
         self.assert_rejected_and_cleaned("does not match the mounted device")
 
+    @requires_directory_descriptors
     def test_rejects_mount_descriptor_on_wrong_device(self):
         self.device_id += 1
         self.assert_rejected_and_cleaned("mount changed before opening")
@@ -227,6 +233,7 @@ class NotaryContainerTests(unittest.TestCase):
                 self.ownership = ownership
                 self.assert_rejected_and_cleaned("Ownership is disabled")
 
+    @requires_directory_descriptors
     def test_rejects_wrong_private_directory_uid_or_mode(self):
         fstat = os.fstat
 
@@ -242,6 +249,7 @@ class NotaryContainerTests(unittest.TestCase):
                 self.assertFalse(self.key.exists())
                 self.key.parent.rmdir()
 
+    @requires_directory_descriptors
     def test_exclusive_create_never_removes_an_existing_object(self):
         self.existing_key = True
         with self.assertRaises(FileExistsError):
@@ -249,6 +257,7 @@ class NotaryContainerTests(unittest.TestCase):
         self.assertEqual(self.key.read_bytes(), b"existing file")
         self.assert_clean()
 
+    @requires_directory_descriptors
     def test_partial_key_write_still_removes_created_key(self):
         fdopen = os.fdopen
 
@@ -270,6 +279,7 @@ class NotaryContainerTests(unittest.TestCase):
         self.assertFalse(self.key.exists())
         self.assert_clean()
 
+    @requires_directory_descriptors
     def test_unlink_failure_still_detaches_and_surfaces_the_error(self):
         unlink = os.unlink
 
@@ -289,6 +299,7 @@ class NotaryContainerTests(unittest.TestCase):
         self.attach_output = plistlib.dumps({"system-entities": self.attach_entities()[1:]})
         self.assert_rejected_and_cleaned("Expected exactly one mounted")
 
+    @requires_directory_descriptors
     def test_eject_retry_checks_the_exact_image_and_removes_key_first(self):
         self.eject_failures = 1
         command = self.command
@@ -306,6 +317,7 @@ class NotaryContainerTests(unittest.TestCase):
         self.assertEqual(self.events[-7:], [info, eject, info, force, info, eject, info])
         self.assert_clean()
 
+    @requires_directory_descriptors
     def test_verified_eject_recovers_from_a_failed_forced_unmount(self):
         self.eject_failures = 1
         self.force_unmount_fails = True
@@ -313,6 +325,7 @@ class NotaryContainerTests(unittest.TestCase):
         self.assertEqual(self.eject_count, 2)
         self.assert_clean()
 
+    @requires_directory_descriptors
     def test_force_retry_skips_a_device_that_no_longer_backs_the_image(self):
         self.eject_failures = 1
         self.device_after_failed_eject = None
@@ -321,6 +334,7 @@ class NotaryContainerTests(unittest.TestCase):
         self.assertEqual(self.eject_count, 1)
         self.assert_clean()
 
+    @requires_directory_descriptors
     def test_force_retry_skips_a_reassigned_disk_number_and_retains_the_image(self):
         self.eject_failures = 1
         self.device_after_failed_eject = "/dev/disk72"
@@ -331,6 +345,7 @@ class NotaryContainerTests(unittest.TestCase):
         self.assertTrue(self.image.is_file())
         self.assertFalse(self.key.exists())
 
+    @requires_directory_descriptors
     def test_still_attached_after_force_retains_image(self):
         self.eject_failures = 1
         self.keep_attached = True
@@ -340,6 +355,7 @@ class NotaryContainerTests(unittest.TestCase):
         self.assertTrue(self.image.is_file())
         self.assertFalse(self.key.exists())
 
+    @requires_directory_descriptors
     def test_unverifiable_detachment_retains_image(self):
         self.bad_readback = True
         with self.assertRaisesRegex(ValueError, "retained credential image.*Invalid hdiutil info plist"):
