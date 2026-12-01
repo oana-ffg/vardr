@@ -21,12 +21,23 @@ class DesktopStartup(unittest.TestCase):
                 try:
                     _, error = app.communicate(timeout=5)
                 except subprocess.TimeoutExpired:
-                    # The error dialog awaits its Quit button. Stop only this test UI.
-                    app.terminate()
-                    _, error = app.communicate(timeout=10)
+                    # With a GUI session the error dialog awaits its Quit button.
+                    _, error = stop(app)
                 else:
-                    self.fail(f"Desktop exited before the error could be acknowledged: {app.returncode}\n{error}")
+                    # A headless runner dismisses the dialog at once; its Quit exits with 1.
+                    # A signal (such as SIGABRT, -6) or 0 would mean the error was not handled.
+                    self.assertEqual(app.returncode, 1, error)
             self.assertIn("Could not open Vardr", error)
             self.assertIn(str(home), error)
             self.assertNotIn("panicked", error)
             self.assertEqual(home.read_text(), "This regular file must be preserved.\n")
+
+
+def stop(app):
+    """Stop only this test UI, so teardown cannot hang CI."""
+    app.terminate()
+    try:
+        return app.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        app.kill()
+        return app.communicate(timeout=10)

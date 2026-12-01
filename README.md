@@ -58,10 +58,17 @@ npx --yes @tauri-apps/cli@2.12.3 build --bundles app
 ```
 
 The app is produced in `target/release/bundle/macos/Vardr Dev.app`, with the distinct
-`com.firefungames.vardr.dev` identity and a separate data directory. It cannot
-auto-update or install/remove the production scheduler. `VARDR_HOME` can select
-an explicit test directory. This keeps local builds from competing with the
-installed Vardr in LaunchServices and Spotlight.
+`com.firefungames.vardr.dev` identity and a separate data directory. This keeps
+local builds from competing with the installed Vardr in LaunchServices and
+Spotlight. `VARDR_HOME` can select an explicit test directory.
+
+The Vardr Dev **desktop app** cannot auto-update, install or remove the production
+scheduler, or migrate data: it refuses to open a directory with a pending
+migration. These limits apply to the app only. **Copy CLI Command** copies the
+regular bundled `vardr` CLI with `--home <dev data directory>`; `--home` selects
+the data directory, not a separate `launchd` label. Do not run `service install`
+or `migrate` from that command: the CLI has one LaunchAgent label, so on a Mac
+without a registered Vardr scheduler it would register the production one.
 
 Official release candidates explicitly add `--config src-tauri/tauri.release.conf.json`
 to the build command. That restores the production name and identity; release

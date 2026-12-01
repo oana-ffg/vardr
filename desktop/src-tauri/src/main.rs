@@ -53,13 +53,31 @@ fn release_build(app: &AppHandle) -> bool {
 
 /// `None` while data from before 0.5.0 awaits migration.
 fn data_directory(app: &AppHandle) -> Result<Option<PathBuf>> {
-    let home = match explicit_home() {
+    resolve_data_directory(release_build(app), explicit_home(), || {
+        Ok(app.path().app_local_data_dir()?)
+    })
+}
+
+/// Production returns `None` while a migration is pending so the user can be offered
+/// one. Vardr Dev refuses instead: a migration rewrites and restarts the production
+/// LaunchAgent, which a development build must never touch. Nothing is written then.
+fn resolve_data_directory(
+    release: bool,
+    explicit: Option<PathBuf>,
+    development_default: impl FnOnce() -> Result<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    let home = match explicit {
         Some(home) => Some(home),
-        None if !release_build(app) => Some(app.path().app_local_data_dir()?),
+        None if !release => Some(development_default()?),
         None => None,
     };
-    let Home::Ready(root) = resolve_home(home)? else {
-        return Ok(None);
+    let root = match resolve_home(home)? {
+        Home::Ready(root) => root,
+        Home::NeedsMigration { .. } if release => return Ok(None),
+        Home::NeedsMigration { from, .. } => anyhow::bail!(
+            "Vardr Dev cannot migrate Vardr data or finish a pending migration in {}. Open that data with the installed Vardr app, or set VARDR_HOME to an empty test directory.",
+            from.display()
+        ),
     };
     std::fs::create_dir_all(&root)
         .with_context(|| format!("cannot create Vardr data directory {}", root.display()))?;
@@ -67,7 +85,13 @@ fn data_directory(app: &AppHandle) -> Result<Option<PathBuf>> {
 }
 
 /// The app opens no window until the user has moved or declined to move the data.
-fn offer_migration(app: &AppHandle) {
+fn offer_migration(app: &AppHandle) -> Result<()> {
+    // `resolve_data_directory` already refuses this; a development build must never
+    // reach the production scheduler through a migration.
+    anyhow::ensure!(
+        release_build(app),
+        "Vardr Dev cannot migrate Vardr data; use the installed Vardr app"
+    );
     let app = app.clone();
     app.clone()
         .dialog()
@@ -103,6 +127,7 @@ fn offer_migration(app: &AppHandle) {
                 }
             });
         });
+    Ok(())
 }
 
 fn helper() -> Result<PathBuf> {
@@ -285,34 +310,12 @@ fn menu_action(app: &AppHandle, id: &str) {
 
 fn setup_desktop(app: &mut tauri::App) -> Result<()> {
     let Some(root) = data_directory(app.handle())? else {
-        offer_migration(app.handle());
-        return Ok(());
+        return offer_migration(app.handle());
     };
     let store = Store::open(root)?;
     let dashboard = Dashboard::bind(0)?;
     let url: tauri::Url = dashboard.entry_url().parse()?;
     let origin = url.origin();
-    let activity = dashboard.activity();
-    let local = store.clone();
-    let handle = app.handle().clone();
-    let server = std::thread::spawn(move || {
-        if let Err(error) = dashboard.run(&local) {
-            handle
-                .dialog()
-                .message(format!("Vardr’s dashboard stopped: {error:#}"))
-                .title("Vardr")
-                .show(|_| {});
-        }
-    });
-    let (update_stop, update_shutdown) = std::sync::mpsc::channel();
-    app.manage(Desktop {
-        store,
-        activity,
-        server: Mutex::new(Some(server)),
-        updating: AtomicBool::new(false),
-        lifecycle: Mutex::new(Lifecycle::Ready),
-        update_stop: Mutex::new(Some(update_stop)),
-    });
     menus(app.handle())?;
     // Local HTTP remains authenticated; the page receives no Tauri IPC capabilities.
     let browser_handle = app.handle().clone();
@@ -350,6 +353,29 @@ fn setup_desktop(app: &mut tauri::App) -> Result<()> {
         })
         .build()?
         .navigate(url)?;
+    // The bound server queues the page's first request until `run` serves it. Starting
+    // the thread only after every fallible step leaves no server behind on a setup error.
+    let activity = dashboard.activity();
+    let local = store.clone();
+    let handle = app.handle().clone();
+    let server = std::thread::spawn(move || {
+        if let Err(error) = dashboard.run(&local) {
+            handle
+                .dialog()
+                .message(format!("Vardr’s dashboard stopped: {error:#}"))
+                .title("Vardr")
+                .show(|_| {});
+        }
+    });
+    let (update_stop, update_shutdown) = std::sync::mpsc::channel();
+    app.manage(Desktop {
+        store,
+        activity,
+        server: Mutex::new(Some(server)),
+        updating: AtomicBool::new(false),
+        lifecycle: Mutex::new(Lifecycle::Ready),
+        update_stop: Mutex::new(Some(update_stop)),
+    });
     if release_build(app.handle()) {
         let handle = app.handle().clone();
         std::thread::spawn(move || {
@@ -452,4 +478,76 @@ fn main() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vardr::store::MIGRATION_RECORD;
+
+    const RECORD: &str = "{\"pending\":true}\n";
+
+    fn pending_migration() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join(MIGRATION_RECORD), RECORD).unwrap();
+        directory
+    }
+
+    fn entries(directory: &std::path::Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn assert_refused_untouched(result: Result<Option<PathBuf>>, directory: &std::path::Path) {
+        let error = format!(
+            "{:#}",
+            result.expect_err("Vardr Dev must refuse a migration")
+        );
+        assert!(error.contains("Vardr Dev cannot migrate"), "{error}");
+        assert!(error.contains(&directory.display().to_string()), "{error}");
+        assert_eq!(entries(directory), [MIGRATION_RECORD]);
+        assert_eq!(
+            std::fs::read_to_string(directory.join(MIGRATION_RECORD)).unwrap(),
+            RECORD
+        );
+    }
+
+    #[test]
+    fn development_refuses_pending_migration_in_explicit_home() {
+        let home = pending_migration();
+        let result = resolve_data_directory(false, Some(home.path().to_owned()), || {
+            panic!("an explicit home replaces the development default")
+        });
+        assert_refused_untouched(result, home.path());
+    }
+
+    #[test]
+    fn development_refuses_pending_migration_in_default_home() {
+        let home = pending_migration();
+        let result = resolve_data_directory(false, None, || Ok(home.path().to_owned()));
+        assert_refused_untouched(result, home.path());
+    }
+
+    #[test]
+    fn production_offers_pending_migration() {
+        let home = pending_migration();
+        let result = resolve_data_directory(true, Some(home.path().to_owned()), || {
+            panic!("production has no development default")
+        });
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(entries(home.path()), [MIGRATION_RECORD]);
+    }
+
+    #[test]
+    fn development_opens_ready_home() {
+        let parent = tempfile::tempdir().unwrap();
+        let home = parent.path().join("Vardr Dev");
+        let result = resolve_data_directory(false, None, || Ok(home.clone()));
+        assert_eq!(result.unwrap(), Some(home.canonicalize().unwrap()));
+        assert!(home.is_dir());
+    }
 }

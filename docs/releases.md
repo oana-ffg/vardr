@@ -53,7 +53,12 @@ Ad-hoc 0.4.2 installations migrate the same way. Do not restore legacy schedulin
 ## Client behavior
 
 Local desktop builds default to **Vardr Dev** (`com.firefungames.vardr.dev`), with
-separate data and no updater or scheduler installation controls. Release CI
+separate data. The desktop app has no updater or scheduler installation controls
+and refuses to open data with a pending migration instead of offering to move it,
+so it never touches the production LaunchAgent. Its **Copy CLI Command** helper is
+the regular CLI with `--home`, which selects only the data directory, not a
+separate `launchd` namespace. Its `service install` or `migrate` would use the
+production LaunchAgent label. Release CI
 explicitly merges `desktop/src-tauri/tauri.release.conf.json` to produce the
 production identity; candidate verification rejects the development identity.
 The local publisher extracts production-ID apps into temporary staging and
