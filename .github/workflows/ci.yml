@@ -54,4 +54,8 @@ jobs:
         working-directory: desktop
         run: npm run tauri -- build --bundles app -- --locked
       - name: Verify app bundle
-        run: python3 scripts/check-desktop-bundle.py target/release/bundle/macos/Vardr.app
+        run: python3 scripts/check-desktop-bundle.py --development 'target/release/bundle/macos/Vardr Dev.app'
+      - name: Verify desktop startup errors do not abort
+        env:
+          VARDR_DESKTOP_BINARY: ${{ github.workspace }}/target/release/bundle/macos/Vardr Dev.app/Contents/MacOS/vardr-desktop
+        run: python3 -B -m unittest discover -s scripts/tests -p test_desktop_startup.py -v

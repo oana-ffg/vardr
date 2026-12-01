@@ -13,6 +13,9 @@ use vardr::{
 use crate::{Desktop, Lifecycle};
 
 pub fn check(app: AppHandle, manual: bool) {
+    if !crate::release_build(&app) {
+        return;
+    }
     let state = app.state::<Desktop>();
     if state.updating.swap(true, Ordering::Relaxed) {
         return;

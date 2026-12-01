@@ -52,6 +52,15 @@ Ad-hoc 0.4.2 installations migrate the same way. Do not restore legacy schedulin
 
 ## Client behavior
 
+Local desktop builds default to **Vardr Dev** (`com.firefungames.vardr.dev`), with
+separate data and no updater or scheduler installation controls. Release CI
+explicitly merges `desktop/src-tauri/tauri.release.conf.json` to produce the
+production identity; candidate verification rejects the development identity.
+The local publisher extracts production-ID apps into temporary staging and
+removes them on success or failure, retaining archives, installers and verification
+receipts. Existing production-ID bundles from old local builds and releases are
+not renamed, deleted or unregistered by a new build.
+
 - `vardr update` checks without installing; `vardr update --install` requires the scheduler stopped.
 - `vardr verify BINARY SIGNATURE --app-version VERSION` checks the compiled trust key and authenticated version without opening private Vardr state.
 - `vardr serve` checks at most once per local date at/after the configured time, only when scheduled workers and investigations are idle. It preserves attempts/errors in `updates.json`; update failures do not stop scheduling.

@@ -47,12 +47,22 @@ fn explicit_home() -> Option<PathBuf> {
     std::env::var_os("VARDR_HOME").map(PathBuf::from)
 }
 
+fn release_build(app: &AppHandle) -> bool {
+    app.config().identifier == "com.firefungames.vardr"
+}
+
 /// `None` while data from before 0.5.0 awaits migration.
-fn data_directory() -> Result<Option<PathBuf>> {
-    let Home::Ready(root) = resolve_home(explicit_home())? else {
+fn data_directory(app: &AppHandle) -> Result<Option<PathBuf>> {
+    let home = match explicit_home() {
+        Some(home) => Some(home),
+        None if !release_build(app) => Some(app.path().app_local_data_dir()?),
+        None => None,
+    };
+    let Home::Ready(root) = resolve_home(home)? else {
         return Ok(None);
     };
-    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(&root)
+        .with_context(|| format!("cannot create Vardr data directory {}", root.display()))?;
     Ok(Some(root.canonicalize()?))
 }
 
@@ -109,7 +119,10 @@ fn helper() -> Result<PathBuf> {
 }
 
 fn menus(app: &AppHandle) -> Result<()> {
-    let updates = MenuItem::with_id(app, "updates", "Check for Updates…", true, None::<&str>)?;
+    // Development bundles must not update themselves into the production app or
+    // install/remove the production LaunchAgent, even with an explicit test home.
+    let release = release_build(app);
+    let updates = MenuItem::with_id(app, "updates", "Check for Updates…", release, None::<&str>)?;
     let app_menu = Submenu::with_items(
         app,
         "Vardr",
@@ -143,14 +156,14 @@ fn menus(app: &AppHandle) -> Result<()> {
         app,
         "start",
         "Start Scheduler at Login…",
-        true,
+        release,
         None::<&str>,
     )?;
     let stop = MenuItem::with_id(
         app,
         "stop",
         "Stop and Remove Scheduler…",
-        true,
+        release,
         None::<&str>,
     )?;
     let data = MenuItem::with_id(app, "data", "Open Data Folder", true, None::<&str>)?;
@@ -188,7 +201,9 @@ fn menu_action(app: &AppHandle, id: &str) {
         desktop_updates::check(app.clone(), true);
         return;
     }
-    let desktop = app.state::<Desktop>();
+    let Some(desktop) = app.try_state::<Desktop>() else {
+        return;
+    };
     if id == "data" {
         if let Err(error) = std::process::Command::new("/usr/bin/open")
             .arg(&desktop.store.root)
@@ -229,7 +244,7 @@ fn menu_action(app: &AppHandle, id: &str) {
         }
         return;
     }
-    if id != "start" && id != "stop" {
+    if (id != "start" && id != "stop") || !release_build(app) {
         return;
     }
     let installing = id == "start";
@@ -268,6 +283,88 @@ fn menu_action(app: &AppHandle, id: &str) {
         });
 }
 
+fn setup_desktop(app: &mut tauri::App) -> Result<()> {
+    let Some(root) = data_directory(app.handle())? else {
+        offer_migration(app.handle());
+        return Ok(());
+    };
+    let store = Store::open(root)?;
+    let dashboard = Dashboard::bind(0)?;
+    let url: tauri::Url = dashboard.entry_url().parse()?;
+    let origin = url.origin();
+    let activity = dashboard.activity();
+    let local = store.clone();
+    let handle = app.handle().clone();
+    let server = std::thread::spawn(move || {
+        if let Err(error) = dashboard.run(&local) {
+            handle
+                .dialog()
+                .message(format!("Vardr’s dashboard stopped: {error:#}"))
+                .title("Vardr")
+                .show(|_| {});
+        }
+    });
+    let (update_stop, update_shutdown) = std::sync::mpsc::channel();
+    app.manage(Desktop {
+        store,
+        activity,
+        server: Mutex::new(Some(server)),
+        updating: AtomicBool::new(false),
+        lifecycle: Mutex::new(Lifecycle::Ready),
+        update_stop: Mutex::new(Some(update_stop)),
+    });
+    menus(app.handle())?;
+    // Local HTTP remains authenticated; the page receives no Tauri IPC capabilities.
+    let browser_handle = app.handle().clone();
+    tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        .on_navigation(move |target| {
+            if target.origin() == origin
+                || target.scheme() == "tauri"
+                || target.host_str() == Some("tauri.localhost")
+            {
+                return true;
+            }
+            if target.scheme() == "t3-thread" && target.host_str() == Some("v1") {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .arg(target.as_str())
+                    .spawn();
+            }
+            false
+        })
+        .on_new_window(move |target, _| {
+            if target.as_str() == ISSUE_TRACKER_URL
+                && !std::process::Command::new("/usr/bin/open")
+                    .arg(ISSUE_TRACKER_URL)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            {
+                browser_handle
+                    .dialog()
+                    .message(format!(
+                        "Could not open GitHub Issues in your browser.\n\n{ISSUE_TRACKER_URL}"
+                    ))
+                    .title("Vardr")
+                    .show(|_| {});
+            }
+            NewWindowResponse::Deny
+        })
+        .build()?
+        .navigate(url)?;
+    if release_build(app.handle()) {
+        let handle = app.handle().clone();
+        std::thread::spawn(move || {
+            update_timer::run(update_shutdown, || {
+                if process::STOP.load(Ordering::Relaxed) {
+                    return false;
+                }
+                desktop_updates::check(handle.clone(), false);
+                true
+            });
+        });
+    }
+    Ok(())
+}
+
 fn main() {
     // LaunchServices supplies a smaller PATH than a terminal. Include installed agent CLIs.
     let mut paths: Vec<PathBuf> =
@@ -300,80 +397,18 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let Some(root) = data_directory()? else {
-                offer_migration(app.handle());
-                return Ok(());
-            };
-            let store = Store::open(root)?;
-            let dashboard = Dashboard::bind(0)?;
-            let url: tauri::Url = dashboard.entry_url().parse()?;
-            let origin = url.origin();
-            let activity = dashboard.activity();
-            let local = store.clone();
-            let handle = app.handle().clone();
-            let server = std::thread::spawn(move || {
-                if let Err(error) = dashboard.run(&local) {
-                    handle
-                        .dialog()
-                        .message(format!("Vardr’s dashboard stopped: {error:#}"))
-                        .title("Vardr")
-                        .show(|_| {});
-                }
-            });
-            let (update_stop, update_shutdown) = std::sync::mpsc::channel();
-            app.manage(Desktop {
-                store,
-                activity,
-                server: Mutex::new(Some(server)),
-                updating: AtomicBool::new(false),
-                lifecycle: Mutex::new(Lifecycle::Ready),
-                update_stop: Mutex::new(Some(update_stop)),
-            });
-            menus(app.handle())?;
-            // Local HTTP remains authenticated; the page receives no Tauri IPC capabilities.
-            let browser_handle = app.handle().clone();
-            tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
-                .on_navigation(move |target| {
-                    if target.origin() == origin
-                        || target.scheme() == "tauri"
-                        || target.host_str() == Some("tauri.localhost")
-                    {
-                        return true;
-                    }
-                    if target.scheme() == "t3-thread" && target.host_str() == Some("v1") {
-                        let _ = std::process::Command::new("/usr/bin/open")
-                            .arg(target.as_str())
-                            .spawn();
-                    }
-                    false
-                })
-                .on_new_window(move |target, _| {
-                    if target.as_str() == ISSUE_TRACKER_URL
-                        && !std::process::Command::new("/usr/bin/open")
-                            .arg(ISSUE_TRACKER_URL)
-                            .status()
-                            .is_ok_and(|status| status.success())
-                    {
-                        browser_handle
-                            .dialog()
-                            .message(format!("Could not open GitHub Issues in your browser.\n\n{ISSUE_TRACKER_URL}"))
-                            .title("Vardr")
-                            .show(|_| {});
-                    }
-                    NewWindowResponse::Deny
-                })
-                .build()?
-                .navigate(url)?;
-            let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                update_timer::run(update_shutdown, || {
-                    if process::STOP.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    desktop_updates::check(handle.clone(), false);
-                    true
-                });
-            });
+            // Tauri panics when a setup hook returns Err. On macOS that crosses
+            // an Objective-C launch callback and aborts before the error is visible.
+            if let Err(error) = setup_desktop(app) {
+                let message = format!("Could not open Vardr: {error:#}");
+                eprintln!("{message}");
+                let handle = app.handle().clone();
+                app.dialog()
+                    .message(message)
+                    .title("Vardr could not start")
+                    .buttons(MessageDialogButtons::OkCustom("Quit".into()))
+                    .show(move |_| handle.exit(1));
+            }
             Ok(())
         })
         .on_menu_event(|app, event| menu_action(app, event.id().as_ref()))

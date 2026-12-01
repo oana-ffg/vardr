@@ -3,6 +3,7 @@ import io
 from contextlib import redirect_stderr
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 import tarfile
@@ -19,6 +20,35 @@ from release_support import (hashes, require_draft, require_new_version, reviewe
 
 
 class ReleaseBoundaries(unittest.TestCase):
+    def test_failed_release_extraction_does_not_leave_a_production_app(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "release"
+            args = SimpleNamespace(run_id="fixture", output=output)
+
+            def run(*command):
+                if command[:3] == ("gh", "run", "download"):
+                    linux = output / "candidates/linux-x86_64"
+                    linux.mkdir(parents=True)
+                    (linux / "vardr-linux-x86_64").write_bytes(b"public test artifact")
+                elif command[:3] == ("ditto", "-x", "-k"):
+                    app = command[-1] / APP
+                    app.mkdir(parents=True)
+                    (app / "Info.plist").write_bytes(b"incomplete extraction")
+                    raise ValueError("Extraction failed")
+
+            with patch("macos_release.sys.platform", "darwin"), \
+                    patch.dict(os.environ, {"GITHUB_ACTIONS": ""}), \
+                    patch("macos_release.reviewed_commit", return_value="reviewed"), \
+                    patch("macos_release.require_candidate_run"), \
+                    patch("macos_release.require_new_version"), \
+                    patch("macos_release.validate_candidate_archive"), \
+                    patch("macos_release.run", side_effect=run):
+                with self.assertRaisesRegex(ValueError, "Extraction failed"):
+                    release(args)
+            self.assertEqual(list(output.glob("apps-*")), [])
+            self.assertEqual(list(output.rglob("*.app")), [])
+            self.assertTrue((output / "artifacts/vardr-linux-x86_64").is_file())
+
     def test_ci_cannot_load_local_apple_authority(self):
         with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), patch("macos_signing.gopass") as secret:
             with self.assertRaisesRegex(ValueError, "local Mac"):

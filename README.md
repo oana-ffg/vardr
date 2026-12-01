@@ -57,7 +57,15 @@ cd desktop
 npx --yes @tauri-apps/cli@2.12.3 build --bundles app
 ```
 
-The app is produced in `target/release/bundle/macos/Vardr.app`. Release builds create a drag-to-Applications DMG with `scripts/create-desktop-dmg.py`.
+The app is produced in `target/release/bundle/macos/Vardr Dev.app`, with the distinct
+`com.firefungames.vardr.dev` identity and a separate data directory. It cannot
+auto-update or install/remove the production scheduler. `VARDR_HOME` can select
+an explicit test directory. This keeps local builds from competing with the
+installed Vardr in LaunchServices and Spotlight.
+
+Official release candidates explicitly add `--config src-tauri/tauri.release.conf.json`
+to the build command. That restores the production name and identity; release
+builds create a drag-to-Applications DMG with `scripts/create-desktop-dmg.py`.
 
 ## Try the CLI
 

@@ -46,7 +46,7 @@ jobs:
         working-directory: desktop
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: npm run tauri -- build --target ${{ matrix.target }} --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}' -- --locked
+        run: npm run tauri -- build --target ${{ matrix.target }} --bundles app --config src-tauri/tauri.release.conf.json -- --locked
       - name: Stage macOS candidate without AppleDouble metadata
         if: runner.os == 'macOS'
         shell: bash

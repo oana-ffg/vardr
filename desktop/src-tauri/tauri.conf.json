@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Vardr",
+  "productName": "Vardr Dev",
   "version": "0.6.0",
-  "identifier": "com.firefungames.vardr",
+  "identifier": "com.firefungames.vardr.dev",
   "build": {
     "beforeBuildCommand": "python3 ../scripts/prepare-desktop.py",
     "frontendDist": "../shell"

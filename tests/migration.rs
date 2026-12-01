@@ -177,6 +177,25 @@ fn fresh_installations_use_the_firefungames_data_directory() {
 }
 
 #[test]
+fn completed_migration_marker_allows_normal_cli_startup() {
+    let mac = Mac::new();
+    let store = mac.legacy_install(&mac.current());
+    let definition = fs::read(store.root.join("jobs/kept.json")).unwrap();
+    let marker = "Vardr moved to com.firefungames.vardr\n";
+    fs::write(mac.legacy(), marker).unwrap();
+
+    assert_eq!(listed(&mac.vardr(&["--json", "list"])), "kept");
+    let status = mac.vardr(&["--json", "status"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert_eq!(fs::read_to_string(mac.legacy()).unwrap(), marker);
+    assert_eq!(
+        fs::read(store.root.join("jobs/kept.json")).unwrap(),
+        definition
+    );
+    assert!(mac.launchctl_calls().is_empty());
+}
+
+#[test]
 fn migration_moves_data_and_replaces_the_running_scheduler() {
     let mac = Mac::new();
     let legacy = mac.legacy_install(&mac.legacy());
