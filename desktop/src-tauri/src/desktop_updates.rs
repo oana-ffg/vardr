@@ -13,7 +13,12 @@ use vardr::{
 use crate::{Desktop, Lifecycle};
 
 pub fn check(app: AppHandle, manual: bool) {
-    let state = app.state::<Desktop>();
+    if !crate::release_build(&app) {
+        return;
+    }
+    let Some(state) = app.try_state::<Desktop>() else {
+        return;
+    };
     if state.updating.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -27,9 +32,9 @@ pub fn check(app: AppHandle, manual: bool) {
                 .title("Vardr update")
                 .show(|_| {});
         }
-        app.state::<Desktop>()
-            .updating
-            .store(false, Ordering::Relaxed);
+        if let Some(state) = app.try_state::<Desktop>() {
+            state.updating.store(false, Ordering::Relaxed);
+        }
     });
 }
 

@@ -47,17 +47,51 @@ fn explicit_home() -> Option<PathBuf> {
     std::env::var_os("VARDR_HOME").map(PathBuf::from)
 }
 
+fn release_build(app: &AppHandle) -> bool {
+    app.config().identifier == "com.firefungames.vardr"
+}
+
 /// `None` while data from before 0.5.0 awaits migration.
-fn data_directory() -> Result<Option<PathBuf>> {
-    let Home::Ready(root) = resolve_home(explicit_home())? else {
-        return Ok(None);
+fn data_directory(app: &AppHandle) -> Result<Option<PathBuf>> {
+    resolve_data_directory(release_build(app), explicit_home(), || {
+        Ok(app.path().app_local_data_dir()?)
+    })
+}
+
+/// Production returns `None` while a migration is pending so the user can be offered
+/// one. Vardr Dev refuses instead: a migration rewrites and restarts the production
+/// LaunchAgent, which a development build must never touch. Nothing is written then.
+fn resolve_data_directory(
+    release: bool,
+    explicit: Option<PathBuf>,
+    development_default: impl FnOnce() -> Result<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    let home = match explicit {
+        Some(home) => Some(home),
+        None if !release => Some(development_default()?),
+        None => None,
     };
-    std::fs::create_dir_all(&root)?;
+    let root = match resolve_home(home)? {
+        Home::Ready(root) => root,
+        Home::NeedsMigration { .. } if release => return Ok(None),
+        Home::NeedsMigration { from, .. } => anyhow::bail!(
+            "Vardr Dev cannot migrate Vardr data or finish a pending migration in {}. Open that data with the installed Vardr app, or set VARDR_HOME to an empty test directory.",
+            from.display()
+        ),
+    };
+    std::fs::create_dir_all(&root)
+        .with_context(|| format!("cannot create Vardr data directory {}", root.display()))?;
     Ok(Some(root.canonicalize()?))
 }
 
 /// The app opens no window until the user has moved or declined to move the data.
-fn offer_migration(app: &AppHandle) {
+fn offer_migration(app: &AppHandle) -> Result<()> {
+    // `resolve_data_directory` already refuses this; a development build must never
+    // reach the production scheduler through a migration.
+    anyhow::ensure!(
+        release_build(app),
+        "Vardr Dev cannot migrate Vardr data; use the installed Vardr app"
+    );
     let app = app.clone();
     app.clone()
         .dialog()
@@ -93,6 +127,7 @@ fn offer_migration(app: &AppHandle) {
                 }
             });
         });
+    Ok(())
 }
 
 fn helper() -> Result<PathBuf> {
@@ -109,7 +144,10 @@ fn helper() -> Result<PathBuf> {
 }
 
 fn menus(app: &AppHandle) -> Result<()> {
-    let updates = MenuItem::with_id(app, "updates", "Check for Updates…", true, None::<&str>)?;
+    // Development bundles must not update themselves into the production app or
+    // install/remove the production LaunchAgent, even with an explicit test home.
+    let release = release_build(app);
+    let updates = MenuItem::with_id(app, "updates", "Check for Updates…", release, None::<&str>)?;
     let app_menu = Submenu::with_items(
         app,
         "Vardr",
@@ -143,14 +181,14 @@ fn menus(app: &AppHandle) -> Result<()> {
         app,
         "start",
         "Start Scheduler at Login…",
-        true,
+        release,
         None::<&str>,
     )?;
     let stop = MenuItem::with_id(
         app,
         "stop",
         "Stop and Remove Scheduler…",
-        true,
+        release,
         None::<&str>,
     )?;
     let data = MenuItem::with_id(app, "data", "Open Data Folder", true, None::<&str>)?;
@@ -184,11 +222,13 @@ fn menus(app: &AppHandle) -> Result<()> {
 }
 
 fn menu_action(app: &AppHandle, id: &str) {
+    let Some(desktop) = app.try_state::<Desktop>() else {
+        return;
+    };
     if id == "updates" {
         desktop_updates::check(app.clone(), true);
         return;
     }
-    let desktop = app.state::<Desktop>();
     if id == "data" {
         if let Err(error) = std::process::Command::new("/usr/bin/open")
             .arg(&desktop.store.root)
@@ -229,7 +269,7 @@ fn menu_action(app: &AppHandle, id: &str) {
         }
         return;
     }
-    if id != "start" && id != "stop" {
+    if (id != "start" && id != "stop") || !release_build(app) {
         return;
     }
     let installing = id == "start";
@@ -268,6 +308,89 @@ fn menu_action(app: &AppHandle, id: &str) {
         });
 }
 
+fn setup_desktop(app: &mut tauri::App) -> Result<()> {
+    let Some(root) = data_directory(app.handle())? else {
+        return offer_migration(app.handle());
+    };
+    let store = Store::open(root)?;
+    let dashboard = Dashboard::bind(0)?;
+    let url: tauri::Url = dashboard.entry_url().parse()?;
+    let origin = url.origin();
+    menus(app.handle())?;
+    // Local HTTP remains authenticated; the page receives no Tauri IPC capabilities.
+    let browser_handle = app.handle().clone();
+    tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        .on_navigation(move |target| {
+            if target.origin() == origin
+                || target.scheme() == "tauri"
+                || target.host_str() == Some("tauri.localhost")
+            {
+                return true;
+            }
+            if target.scheme() == "t3-thread" && target.host_str() == Some("v1") {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .arg(target.as_str())
+                    .spawn();
+            }
+            false
+        })
+        .on_new_window(move |target, _| {
+            if target.as_str() == ISSUE_TRACKER_URL
+                && !std::process::Command::new("/usr/bin/open")
+                    .arg(ISSUE_TRACKER_URL)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            {
+                browser_handle
+                    .dialog()
+                    .message(format!(
+                        "Could not open GitHub Issues in your browser.\n\n{ISSUE_TRACKER_URL}"
+                    ))
+                    .title("Vardr")
+                    .show(|_| {});
+            }
+            NewWindowResponse::Deny
+        })
+        .build()?
+        .navigate(url)?;
+    // The bound server queues the page's first request until `run` serves it. Starting
+    // the thread only after every fallible step leaves no server behind on a setup error.
+    let activity = dashboard.activity();
+    let local = store.clone();
+    let handle = app.handle().clone();
+    let server = std::thread::spawn(move || {
+        if let Err(error) = dashboard.run(&local) {
+            handle
+                .dialog()
+                .message(format!("Vardr’s dashboard stopped: {error:#}"))
+                .title("Vardr")
+                .show(|_| {});
+        }
+    });
+    let (update_stop, update_shutdown) = std::sync::mpsc::channel();
+    app.manage(Desktop {
+        store,
+        activity,
+        server: Mutex::new(Some(server)),
+        updating: AtomicBool::new(false),
+        lifecycle: Mutex::new(Lifecycle::Ready),
+        update_stop: Mutex::new(Some(update_stop)),
+    });
+    if release_build(app.handle()) {
+        let handle = app.handle().clone();
+        std::thread::spawn(move || {
+            update_timer::run(update_shutdown, || {
+                if process::STOP.load(Ordering::Relaxed) {
+                    return false;
+                }
+                desktop_updates::check(handle.clone(), false);
+                true
+            });
+        });
+    }
+    Ok(())
+}
+
 fn main() {
     // LaunchServices supplies a smaller PATH than a terminal. Include installed agent CLIs.
     let mut paths: Vec<PathBuf> =
@@ -300,80 +423,18 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let Some(root) = data_directory()? else {
-                offer_migration(app.handle());
-                return Ok(());
-            };
-            let store = Store::open(root)?;
-            let dashboard = Dashboard::bind(0)?;
-            let url: tauri::Url = dashboard.entry_url().parse()?;
-            let origin = url.origin();
-            let activity = dashboard.activity();
-            let local = store.clone();
-            let handle = app.handle().clone();
-            let server = std::thread::spawn(move || {
-                if let Err(error) = dashboard.run(&local) {
-                    handle
-                        .dialog()
-                        .message(format!("Vardr’s dashboard stopped: {error:#}"))
-                        .title("Vardr")
-                        .show(|_| {});
-                }
-            });
-            let (update_stop, update_shutdown) = std::sync::mpsc::channel();
-            app.manage(Desktop {
-                store,
-                activity,
-                server: Mutex::new(Some(server)),
-                updating: AtomicBool::new(false),
-                lifecycle: Mutex::new(Lifecycle::Ready),
-                update_stop: Mutex::new(Some(update_stop)),
-            });
-            menus(app.handle())?;
-            // Local HTTP remains authenticated; the page receives no Tauri IPC capabilities.
-            let browser_handle = app.handle().clone();
-            tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
-                .on_navigation(move |target| {
-                    if target.origin() == origin
-                        || target.scheme() == "tauri"
-                        || target.host_str() == Some("tauri.localhost")
-                    {
-                        return true;
-                    }
-                    if target.scheme() == "t3-thread" && target.host_str() == Some("v1") {
-                        let _ = std::process::Command::new("/usr/bin/open")
-                            .arg(target.as_str())
-                            .spawn();
-                    }
-                    false
-                })
-                .on_new_window(move |target, _| {
-                    if target.as_str() == ISSUE_TRACKER_URL
-                        && !std::process::Command::new("/usr/bin/open")
-                            .arg(ISSUE_TRACKER_URL)
-                            .status()
-                            .is_ok_and(|status| status.success())
-                    {
-                        browser_handle
-                            .dialog()
-                            .message(format!("Could not open GitHub Issues in your browser.\n\n{ISSUE_TRACKER_URL}"))
-                            .title("Vardr")
-                            .show(|_| {});
-                    }
-                    NewWindowResponse::Deny
-                })
-                .build()?
-                .navigate(url)?;
-            let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                update_timer::run(update_shutdown, || {
-                    if process::STOP.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    desktop_updates::check(handle.clone(), false);
-                    true
-                });
-            });
+            // Tauri panics when a setup hook returns Err. On macOS that crosses
+            // an Objective-C launch callback and aborts before the error is visible.
+            if let Err(error) = setup_desktop(app) {
+                let message = format!("Could not open Vardr: {error:#}");
+                eprintln!("{message}");
+                let handle = app.handle().clone();
+                app.dialog()
+                    .message(message)
+                    .title("Vardr could not start")
+                    .buttons(MessageDialogButtons::OkCustom("Quit".into()))
+                    .show(move |_| handle.exit(1));
+            }
             Ok(())
         })
         .on_menu_event(|app, event| menu_action(app, event.id().as_ref()))
@@ -417,4 +478,76 @@ fn main() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vardr::store::MIGRATION_RECORD;
+
+    const RECORD: &str = "{\"pending\":true}\n";
+
+    fn pending_migration() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join(MIGRATION_RECORD), RECORD).unwrap();
+        directory
+    }
+
+    fn entries(directory: &std::path::Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn assert_refused_untouched(result: Result<Option<PathBuf>>, directory: &std::path::Path) {
+        let error = format!(
+            "{:#}",
+            result.expect_err("Vardr Dev must refuse a migration")
+        );
+        assert!(error.contains("Vardr Dev cannot migrate"), "{error}");
+        assert!(error.contains(&directory.display().to_string()), "{error}");
+        assert_eq!(entries(directory), [MIGRATION_RECORD]);
+        assert_eq!(
+            std::fs::read_to_string(directory.join(MIGRATION_RECORD)).unwrap(),
+            RECORD
+        );
+    }
+
+    #[test]
+    fn development_refuses_pending_migration_in_explicit_home() {
+        let home = pending_migration();
+        let result = resolve_data_directory(false, Some(home.path().to_owned()), || {
+            panic!("an explicit home replaces the development default")
+        });
+        assert_refused_untouched(result, home.path());
+    }
+
+    #[test]
+    fn development_refuses_pending_migration_in_default_home() {
+        let home = pending_migration();
+        let result = resolve_data_directory(false, None, || Ok(home.path().to_owned()));
+        assert_refused_untouched(result, home.path());
+    }
+
+    #[test]
+    fn production_offers_pending_migration() {
+        let home = pending_migration();
+        let result = resolve_data_directory(true, Some(home.path().to_owned()), || {
+            panic!("production has no development default")
+        });
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(entries(home.path()), [MIGRATION_RECORD]);
+    }
+
+    #[test]
+    fn development_opens_ready_home() {
+        let parent = tempfile::tempdir().unwrap();
+        let home = parent.path().join("Vardr Dev");
+        let result = resolve_data_directory(false, None, || Ok(home.clone()));
+        assert_eq!(result.unwrap(), Some(home.canonicalize().unwrap()));
+        assert!(home.is_dir());
+    }
 }
