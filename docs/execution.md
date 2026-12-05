@@ -2,9 +2,9 @@
 
 One native process schedules jobs. The UI is a separate, optional native HTTP server that serves a small embedded HTML/JavaScript page. No JavaScript runtime is installed with Vardr. Closing the browser or UI server does not affect `serve`.
 
-The scheduler sleeps between two-second checks. Default scheduled concurrency is one, including failure investigations; increase `max_concurrency` deliberately. Manual CLI/UI runs are explicit and can run other jobs concurrently, but every job has an OS file lock that prevents overlap across all entry points.
+The scheduler sleeps between two-second checks. Default scheduled concurrency is one, including failure investigations; increase `max_concurrency` deliberately. [Continuous jobs](jobs.md#continuous-jobs) and their investigations run outside that limit: each one is a single supervised process that wakes for output or every quarter second. Manual CLI/UI runs are explicit and can run other jobs concurrently, but every job has an OS file lock that prevents overlap across all entry points.
 
-Output streams into a per-run file with a default 1 MiB cap. Remaining output is drained and discarded so a verbose child cannot deadlock on a full pipe. Vardr retains 30 completed runs per job by default. Records and investigation output are separate. Logs can contain sensitive command output; the data root is private to the current user on Unix.
+Output streams into a per-run file with a default 1 MiB cap. Remaining output is drained and discarded so a verbose child cannot deadlock on a full pipe. A continuous process instead keeps its newest output, at most two caps per run. Vardr retains 30 completed runs per job by default. Records and investigation output are separate. Logs can contain sensitive command output; the data root is private to the current user on Unix.
 
 ## Schedules
 
@@ -14,12 +14,13 @@ Output streams into a per-run file with a default 1 MiB cap. Remaining output is
 - `catch_up: true`: after an interruption, coalesce missed occurrences into the latest one. Never replay a whole backlog.
 - New and edited definitions establish a fresh scheduling baseline. Pausing/resuming does not replay the time spent paused.
 - Jobs compete by due time, oldest first. A manual run does not move the scheduled watermark.
+- Continuous jobs have no occurrences. Their run window's `until` is a wall-clock deadline stored in the definition, so restarts cannot reset it.
 
 This is **at-most-once dispatch**, not exactly-once external effects. Dispatch intent is persisted before spawning. A crash between these steps can miss an invocation; a crash during a command can leave partial side effects. On scheduler restart, abandoned running records become `interrupted`; Vardr does not automatically retry them. Inspect effects before retrying a job that sends messages, purchases, or changes external systems.
 
 ## Lifetimes
 
-The runner uses nonblocking pipes and creates a process group per local command. Escaped descendants cannot keep pipe handling alive beyond the 250 ms cleanup grace. On timeout or normal SIGINT/SIGTERM shutdown, the group is killed and the child reaped. Commands should finish their work within their process lifetime; background daemons are not a supported job type. A machine power loss or SIGKILL can bypass cleanup. The next scheduler startup marks unfinished records for inspection, but does not claim that every escaped child or external operation stopped.
+The runner uses nonblocking pipes and creates a process group per local command. Escaped descendants cannot keep pipe handling alive beyond the 250 ms cleanup grace. On timeout or normal SIGINT/SIGTERM shutdown, the group is killed and the child reaped. A continuous job's process group gets SIGTERM and 10 seconds to exit before SIGKILL, which fits within launchd's 20-second limit for stopping the scheduler. Commands that are not continuous should finish their work within their process lifetime; they should not leave daemons behind. A machine power loss or SIGKILL can bypass cleanup. The next scheduler startup marks unfinished records for inspection, but does not claim that every escaped child or external operation stopped. A continuous job's process can survive such a crash: its process group is recorded by PID and kernel start time, so the next scheduler stops it (SIGTERM, then SIGKILL after 10 seconds) before starting a new one, and never signals a reused PID. Until then its output is lost: its output pipe closed with the scheduler, so writing output raises SIGPIPE, which ends a process that does not ignore it. A descendant that moved itself out of that process group (for example a daemon that called `setsid`) escapes this, as it escapes a normal stop.
 
 Malformed job files are reported individually and do not block valid jobs. Corrupt history for one job is exposed as a recovery/history error. Startup failures that can still write the data directory leave a bounded last-error record in `service.json`.
 

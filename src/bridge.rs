@@ -26,7 +26,7 @@ pub fn respond(store: &Store, request: Request) -> Value {
             Operation::Save { job } => Ok(serde_json::to_value(store.save(*job)?)?),
             Operation::Logs { id } => Ok(json!({"text":runner::logs(store, &id, false)?})),
             Operation::Remove { id, revision } => {
-                store.remove(&id, Some(revision))?;
+                crate::supervisor::remove(store, &id, Some(revision))?;
                 Ok(json!({"removed":id}))
             }
         }

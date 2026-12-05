@@ -2,7 +2,7 @@
 
 `vardr put FILE.json` validates the whole definition before saving. `vardr show ID` returns the exact saved definition, including the revision required to update it. Unknown fields are rejected.
 
-`vardr remove ID` deletes the definition with its schedule state and run history. It is refused while the job is running, and cannot be undone; use `pause` to stop a job while keeping its history. A job later created with the same ID continues the removed job's revision numbers, so an edit or scheduled run prepared for the removed job is rejected instead of applying to the new one.
+`vardr remove ID` deletes the definition with its schedule state and run history. It is refused while a run is in progress (a continuous job is first paused and removed once the scheduler has stopped its process; see below), and cannot be undone; use `pause` to stop a job while keeping its history. A job later created with the same ID continues the removed job's revision numbers, so an edit or scheduled run prepared for the removed job is rejected instead of applying to the new one.
 
 Required fields:
 
@@ -10,9 +10,9 @@ Required fields:
 - `name`, `purpose`: nonempty human descriptions.
 - `cwd`: an absolute working directory on this installation's machine. A temporarily missing directory produces a per-job run failure; it does not prevent other jobs from running.
 - `target`: one of the targets below.
-- `schedule`: `{"type":"manual"}`, `{"type":"interval","seconds":3600}`, or `{"type":"daily","time":"03:10","timezone":"Europe/Copenhagen","weekdays":[1,2,3,4,5]}`. Weekdays use Monday=1 to Sunday=7; omitted/empty means every day.
+- `schedule`: `{"type":"manual"}`, `{"type":"interval","seconds":3600}`, or `{"type":"daily","time":"03:10","timezone":"Europe/Copenhagen","weekdays":[1,2,3,4,5]}`. Weekdays use Monday=1 to Sunday=7; omitted/empty means every day. `{"type":"continuous"}` or `{"type":"continuous","until":"2026-12-12T09:00:00Z"}` keeps a command running; see [continuous jobs](#continuous-jobs).
 
-Optional fields: `project`, `machine`, `enabled` (default true), `catch_up` (default false), `timeout_seconds` (default 3600), `prompt` (required for agent targets), `investigation`. The tool maintains `revision` and `updated_at`.
+Optional fields: `project`, `machine`, `enabled` (default true), `catch_up` (default false), `timeout_seconds` (default 3600), `prompt` (required for agent targets), `investigation`. `catch_up` and `timeout_seconds` apply to one invocation of an interval, daily or manual job; continuous jobs ignore them. The tool maintains `revision` and `updated_at`.
 
 `machine` is a display label. The local data directory determines execution ownership. Do not copy the same enabled schedules to two hosts unless you want two independent executions.
 
@@ -21,6 +21,34 @@ Optional fields: `project`, `machine`, `enabled` (default true), `catch_up` (def
 `{"type":"command","argv":["/bin/echo","hello"]}`
 
 Arguments are passed directly, without shell interpolation. An explicit `/bin/sh -c` command is supported if a shell is part of the intended task. The environment is inherited from Vardr. Do not put credentials in argv or public job examples.
+
+## Continuous jobs
+
+A continuous job keeps one process running while it is enabled, for watchers and similar long-lived commands:
+
+```json
+{
+  "id": "network-watch",
+  "name": "Network watcher",
+  "purpose": "Record network events for later review.",
+  "cwd": "/tmp",
+  "target": { "type": "command", "argv": ["/usr/local/bin/example-watcher", "--verbose"] },
+  "schedule": { "type": "continuous", "until": "2026-12-12T09:00:00Z" }
+}
+```
+
+Omit `until` to run without an end. Only command targets can be continuous; agent and T3 targets run once per invocation.
+
+- **Starting.** The running scheduler (`vardr serve`, or the installed service) starts the process within a few seconds of the job being saved or resumed, and when the scheduler itself starts. `serve --once` does not start continuous jobs. Continuous jobs do not count toward `max_concurrency`, so they never delay interval or daily jobs.
+- **Exits.** A process that exits on its own, with any exit code, is restarted. While it keeps exiting within five minutes of starting, restarts back off 1, 2, 4 … seconds up to five minutes; a process that ran longer restarts after one second. After three such early exits in a row, `vardr status` and the dashboard report a crash loop until a process runs for five minutes.
+- **Stopping.** Pausing, an edit to the command (`argv` or `env`) or working directory, a schedule that is no longer continuous, removal, a definition that becomes unreadable, the end of the run window and scheduler shutdown stop the process: SIGTERM to its process group, then SIGKILL after 10 seconds. The run is recorded as `stopped`, with the reason in its `error` field (`paused`, `definition changed`, `run window ended`, `scheduler stopped`, …). After such an edit a new process starts with the new definition.
+- **Other edits.** A new run window or a changed `name`, `purpose`, `project`, `machine` or `investigation` applies to the running process without restarting it: a new `until` decides when the current process ends, and the current run keeps the revision it started with while later restarts and investigations use the edited definition.
+- **Removing.** `vardr remove` (and the dashboard's Delete) pauses an enabled continuous job, waits up to 18 seconds for the scheduler to stop its process, then deletes it. If the process, or a failure investigation it started, has not finished by then, the job stays paused; run `remove` again.
+- **Run window.** `until` is an absolute deadline. Pausing does not extend it, and scheduler or machine restarts do not reset it. After it passes, the job stays enabled but is not restarted. `vardr schedule ID --continuous --for 7d` sets a new window from now (`s`, `m`, `h` or `d`), `--until 2026-12-12T09:00:00+01:00` sets an exact end, and `--continuous` alone removes the end.
+- **Runs and output.** Each process lifetime is one run in `history`, and `logs` shows the current process's output while it runs. A continuous process keeps its newest output: when its log reaches `log_limit_bytes` it replaces the run's previous log file, so each run keeps at most two limits of recent output, and `logs` notes that older output was discarded.
+- **Manual runs.** `vardr run` and the dashboard's Run now are refused; resume the job instead.
+- **Investigations.** A failed exit (nonzero, or a launch failure) can start the configured investigator, subject to its cooldown, while the process restarts. One investigation per job runs at a time: a failure while one is running is not investigated. A deliberately stopped process is never investigated. A running investigation keeps the job's run lock, so after a pause or edit the new process starts, and a removal completes, only once that investigation finishes (or times out); scheduler shutdown interrupts it. Once the scheduler has installed an automatic update, it starts no further investigations, waits for running ones, then restarts every continuous process under the new binary.
+- **Crash recovery.** While a process runs, its job's state records its PID together with the kernel's start time for it (and, on Linux, the boot ID). If the scheduler is killed without cleanup (SIGKILL, a crash), the process keeps running; the next scheduler start, or `vardr remove` if no scheduler runs, stops it gracefully, as above, before anything starts a new one. A PID that now belongs to another process, or a record from before a reboot, is never signalled. The run it was in is recorded as `interrupted`.
 
 ## Codex and Claude Code
 

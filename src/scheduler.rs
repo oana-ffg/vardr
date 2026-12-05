@@ -3,6 +3,7 @@ use crate::{
     process::STOP,
     runner::{self, Workers},
     store::{self, Store},
+    supervisor::{self, Supervisors},
     updates,
 };
 use anyhow::Result;
@@ -60,26 +61,31 @@ fn serve_loop(store: &Store, once: bool) -> Result<bool> {
 fn serve_loop_with_wait(store: &Store, once: bool, mut wait: impl FnMut() -> bool) -> Result<bool> {
     let mut errors = recover_interrupted(store)?;
     let mut workers = Workers::default();
+    let mut supervisors = Supervisors::default();
     let mut last_heartbeat = Instant::now() - crate::heartbeat::INTERVAL;
     let mut last_reported = None;
+    // An update is installed: dispatch nothing new, and restart once idle.
+    let mut restart_for_update = false;
     loop {
         for (id, result) in workers.reap() {
-            match result {
-                Ok(_) => {
-                    errors.remove(&id);
-                }
-                Err(e) => {
-                    errors.insert(id, format!("{e:#}"));
-                }
-            }
+            record_result(&mut errors, id, result.map(|_| ()));
+        }
+        for (id, result) in supervisors.reap() {
+            record_result(&mut errors, id, result);
         }
         let stopped = STOP.load(Ordering::Relaxed);
-        if stopped && workers.tasks.is_empty() {
+        if stopped && workers.tasks.is_empty() && supervisors.is_empty() {
             break;
         }
         if !stopped {
             errors.retain(|key, _| !key.starts_with("job:"));
-            match dispatch_due(store, &mut workers) {
+            match scan(
+                store,
+                &mut workers,
+                &mut supervisors,
+                once,
+                !restart_for_update,
+            ) {
                 Ok(job_errors) => {
                     errors.remove("scheduler");
                     errors.extend(job_errors);
@@ -88,11 +94,23 @@ fn serve_loop_with_wait(store: &Store, once: bool, mut wait: impl FnMut() -> boo
                     errors.insert("scheduler".into(), format!("{e:#}"));
                 }
             }
-            if workers.tasks.is_empty() && !once {
+            errors.extend(
+                supervisors
+                    .problems()
+                    .into_iter()
+                    .map(|(id, problem)| (format!("job:{id}"), problem)),
+            );
+            // Continuous jobs never leave the scheduler idle, so they do not hold
+            // back an update; they restart under the new binary. Their running
+            // investigations do, as one-shot runs and their investigations do.
+            let idle = workers.tasks.is_empty() && !supervisors.investigating();
+            if idle && !restart_for_update && !once {
                 match updates::automatic(store) {
                     Ok(true) => {
-                        report(store, &[], &errors, 0)?;
-                        return Ok(true);
+                        // An investigation may have started during the download.
+                        // Let it finish rather than wait for it while blocked.
+                        restart_for_update = true;
+                        supervisors.hold_investigations();
                     }
                     Ok(false) => (),
                     Err(e) => {
@@ -100,8 +118,20 @@ fn serve_loop_with_wait(store: &Store, once: bool, mut wait: impl FnMut() -> boo
                     }
                 }
             }
+            if restart_for_update && workers.tasks.is_empty() && !supervisors.investigating() {
+                for (id, result) in supervisors.finish("scheduler restarting to apply an update") {
+                    record_result(&mut errors, id, result);
+                }
+                report(store, &[], &errors, 0)?;
+                return Ok(true);
+            }
         }
-        let running: Vec<_> = workers.tasks.keys().cloned().collect();
+        let running: Vec<_> = workers
+            .tasks
+            .keys()
+            .chain(supervisors.active_ids())
+            .cloned()
+            .collect();
         let summary = (running.clone(), errors.clone());
         if last_heartbeat.elapsed() >= crate::heartbeat::INTERVAL
             || last_reported.as_ref() != Some(&summary)
@@ -139,8 +169,55 @@ fn serve_loop_with_wait(store: &Store, once: bool, mut wait: impl FnMut() -> boo
             break;
         }
     }
+    for (id, result) in supervisors.finish("scheduler stopped") {
+        record_result(&mut errors, id, result);
+    }
     report(store, &[], &errors, 0)?;
     Ok(false)
+}
+/// A worker or supervisor's error stays reported until that job next ends cleanly.
+fn record_result(errors: &mut BTreeMap<String, String>, id: String, result: Result<()>) {
+    match result {
+        Ok(()) => {
+            errors.remove(&id);
+        }
+        Err(e) => {
+            errors.insert(id, format!("{e:#}"));
+        }
+    }
+}
+/// One pass over the job definitions: dispatch due occurrences if `dispatch`, and,
+/// unless this is a `--once` pass, keep continuous jobs running.
+fn scan(
+    store: &Store,
+    workers: &mut Workers,
+    supervisors: &mut Supervisors,
+    once: bool,
+    dispatch: bool,
+) -> Result<BTreeMap<String, String>> {
+    let inventory = store.jobs()?;
+    let mut errors: BTreeMap<_, _> = inventory
+        .errors
+        .into_iter()
+        .map(|(id, e)| (format!("job:{id}"), e))
+        .collect();
+    if !once {
+        errors.extend(supervisors.reconcile(
+            store,
+            &inventory.jobs,
+            |id| workers.tasks.contains_key(id),
+            Utc::now(),
+        ));
+    }
+    if dispatch {
+        let occurrences: Vec<_> = inventory
+            .jobs
+            .into_iter()
+            .filter(|j| !j.schedule.is_continuous() && !supervisors.contains(&j.id))
+            .collect();
+        errors.extend(dispatch_due(store, workers, occurrences)?);
+    }
+    Ok(errors)
 }
 /// An unreserved occurrence due by `until`. Dispatch passes `until == now`.
 pub(crate) fn due_by(
@@ -153,17 +230,16 @@ pub(crate) fn due_by(
     let watermark = state.watermark.map_or(baseline, |w| w.max(baseline));
     job.schedule.due(watermark, until)
 }
-fn dispatch_due(store: &Store, workers: &mut Workers) -> Result<BTreeMap<String, String>> {
+fn dispatch_due(
+    store: &Store,
+    workers: &mut Workers,
+    jobs: Vec<Job>,
+) -> Result<BTreeMap<String, String>> {
     let settings = store.settings()?;
     let now = Utc::now();
-    let inventory = store.jobs()?;
-    let mut errors: BTreeMap<_, _> = inventory
-        .errors
-        .into_iter()
-        .map(|(id, e)| (format!("job:{id}"), e))
-        .collect();
+    let mut errors = BTreeMap::new();
     let mut candidates = Vec::new();
-    for job in inventory.jobs.into_iter().filter(|j| {
+    for job in jobs.into_iter().filter(|j| {
         j.enabled && j.schedule != Schedule::Manual && !workers.tasks.contains_key(&j.id)
     }) {
         let result = (|| -> Result<Option<chrono::DateTime<Utc>>> {
@@ -235,6 +311,8 @@ fn recover_interrupted(store: &Store) -> Result<BTreeMap<String, String>> {
             continue;
         };
         let result = (|| -> Result<()> {
+            // Before a new process can start beside it.
+            supervisor::stop_orphan(store, id)?;
             for mut run in store.runs(id)? {
                 let investigation_running = run
                     .investigation
@@ -345,7 +423,9 @@ mod tests {
         }))
         .unwrap();
         let mut job = store.save(job).unwrap();
-        let scan = |workers: &mut Workers| dispatch_due(&store, workers).unwrap();
+        let mut supervisors = Supervisors::default();
+        let mut scan =
+            |workers: &mut Workers| scan(&store, workers, &mut supervisors, false, true).unwrap();
         assert!(scan(&mut workers).is_empty());
         assert!(workers.tasks.is_empty());
         let path = store.root.join("jobs/edited.json");

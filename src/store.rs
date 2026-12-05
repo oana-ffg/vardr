@@ -238,6 +238,20 @@ impl Store {
             sync_parent(&removed)?;
             write_json(&removed.join(format!("{id}.json")), &Removed { revision })?;
         }
+        // A scheduler killed without cleanup can leave a continuous job's process
+        // running, recorded only in this state; stop it rather than forget it.
+        let saved = self
+            .state(id)
+            .with_context(|| {
+                format!(
+                    "cannot read the state of {id}; fix or delete {} by hand",
+                    state.display()
+                )
+            })?
+            .supervised;
+        if let Some(saved) = saved {
+            crate::process::stop_orphan(&saved, crate::process::STOP_GRACE)?;
+        }
         // The definition goes first: without it nothing schedules the job, whereas
         // a job without its state could replay occurrences it already ran.
         for file in [&path, &state] {

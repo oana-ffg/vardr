@@ -33,7 +33,8 @@ enum Commands {
     Put {
         file: PathBuf,
     },
-    /// Delete a job with its schedule state and run history. Refused while it runs.
+    /// Delete a job with its schedule state and run history. Refused while a run is in
+    /// progress; a continuous job is paused and removed once its process stops.
     Remove {
         id: String,
     },
@@ -44,6 +45,7 @@ enum Commands {
         id: String,
     },
     /// Run now, including when paused. A manual run does not move the schedule.
+    /// Continuous jobs run only under the scheduler.
     Run {
         id: String,
     },
@@ -64,10 +66,20 @@ enum Commands {
         /// Comma-separated ISO weekdays (Monday=1 … Sunday=7). Omit to keep the current list. `all` runs every day.
         #[arg(long, requires = "daily")]
         weekdays: Option<String>,
-        #[arg(long, conflicts_with_all=["daily","manual"])]
+        #[arg(long, conflicts_with_all=["daily","manual","continuous"])]
         every: Option<u64>,
-        #[arg(long, conflicts_with_all=["daily","every"])]
+        #[arg(long, conflicts_with_all=["daily","every","continuous"])]
         manual: bool,
+        /// Keep one process running while enabled, restarting it when it exits.
+        #[arg(long, conflicts_with_all=["daily","every","manual"])]
+        continuous: bool,
+        /// Stop a continuous job this long from now, e.g. 90m, 12h or 7d. Omit both
+        /// --for and --until to run without an end.
+        #[arg(long = "for", requires = "continuous", conflicts_with = "until", value_parser = parse_duration)]
+        run_for: Option<chrono::Duration>,
+        /// Stop a continuous job at this RFC 3339 time, e.g. 2026-12-12T09:00:00+01:00.
+        #[arg(long, requires = "continuous", value_parser = parse_until)]
+        until: Option<chrono::DateTime<chrono::Utc>>,
     },
     /// Toggle a configured investigator. Configure its target in the job definition first.
     Investigate {
@@ -258,17 +270,27 @@ fn entry(cli: Cli) -> Result<()> {
             output(&store.save(job)?)?;
         }
         Commands::Remove { id } => {
-            store.remove(&id, None)?;
+            vardr::supervisor::remove(&store, &id, None)?;
             output(&json!({"removed":id}))?;
         }
         Commands::Pause { id } => output(&store.update(&id, |job| {
             job.enabled = false;
             Ok(())
         })?)?,
-        Commands::Resume { id } => output(&store.update(&id, |job| {
-            job.enabled = true;
-            Ok(())
-        })?)?,
+        Commands::Resume { id } => {
+            let job = store.update(&id, |job| {
+                job.enabled = true;
+                Ok(())
+            })?;
+            if let Schedule::Continuous { until: Some(until) } = job.schedule
+                && until <= chrono::Utc::now()
+            {
+                eprintln!(
+                    "vardr: {id}'s run window ended at {until}; it stays stopped until you set a new one, e.g. `vardr schedule {id} --continuous --for 7d`"
+                );
+            }
+            output(&job)?;
+        }
         Commands::Run { id } => {
             let run = runner::run(&store, &id)?;
             output(&run)?;
@@ -294,6 +316,9 @@ fn entry(cli: Cli) -> Result<()> {
             weekdays,
             every,
             manual,
+            continuous,
+            run_for,
+            until,
         } => {
             output(&store.update(&id, |job| {
                 job.schedule = if let Some(time) = daily {
@@ -312,8 +337,18 @@ fn entry(cli: Cli) -> Result<()> {
                     }
                 } else if let Some(seconds) = every {
                     Schedule::Interval { seconds }
+                } else if continuous {
+                    let until = match run_for {
+                        Some(duration) => Some(
+                            chrono::Utc::now()
+                                .checked_add_signed(duration)
+                                .context("duration is too long")?,
+                        ),
+                        None => until,
+                    };
+                    Schedule::Continuous { until }
                 } else {
-                    ensure!(manual, "choose --daily, --every, or --manual");
+                    ensure!(manual, "choose --daily, --every, --continuous, or --manual");
                     Schedule::Manual
                 };
                 Ok(())
@@ -470,6 +505,35 @@ fn parse_weekdays(value: &str) -> Result<Vec<u32>> {
         "weekdays must be 1–7 (Monday=1) separated by commas, or all"
     );
     Ok(days)
+}
+
+/// A positive whole number with a unit: s, m, h or d.
+fn parse_duration(value: &str) -> Result<chrono::Duration> {
+    let usage = "use a whole number with s, m, h or d, e.g. 90m or 7d";
+    let seconds = match value.chars().last() {
+        Some('s') => 1,
+        Some('m') => 60,
+        Some('h') => 3600,
+        Some('d') => 86_400,
+        _ => bail!(usage),
+    };
+    let number: i64 = value[..value.len() - 1]
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)
+        .context(usage)?;
+    number
+        .checked_mul(seconds)
+        .and_then(chrono::Duration::try_seconds)
+        .context("duration is too long")
+}
+
+fn parse_until(value: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    let until = chrono::DateTime::parse_from_rfc3339(value)
+        .context("use an RFC 3339 time with an offset, e.g. 2026-12-12T09:00:00+01:00")?
+        .to_utc();
+    ensure!(until > chrono::Utc::now(), "--until must be in the future");
+    Ok(until)
 }
 
 fn stdin_json() -> Result<Vec<u8>> {

@@ -31,6 +31,7 @@ Vardr is a lightweight Rust CLI and background runner with an optional native ma
 
 - Required names and purpose descriptions, project/machine labels, and a working directory for each automation.
 - Manual, interval, and daily schedules with IANA timezones and optional weekdays. Pause, resume, reschedule, delete, and run now through the CLI or dashboard.
+- Continuous jobs: long-running commands such as watchers, kept running while enabled, restarted with backoff when they exit, stopped gracefully on pause, delete, a changed command, or at the end of an optional run window, and stopped on the next start if the scheduler was killed.
 - Ordinary commands, Codex CLI, Claude Code, and T3 Code launches. Existing Codex/T3 schedules remain independent; Vardr does not modify their scheduler files.
 - Durable run records, bounded streaming logs, timeouts that terminate process groups, per-job overlap prevention, and configurable scheduler concurrency (one by default).
 - Optional **spawn an agent to investigate failures**, with a separate result/log and a per-job cooldown. Investigations diagnose; they do not automatically repair or retry jobs. The original failure stays a failure.
@@ -122,6 +123,8 @@ vardr show hello
 vardr schedule hello --daily 09:00 --timezone Europe/Copenhagen
 vardr schedule hello --daily 09:00 --timezone Europe/Copenhagen --weekdays 1,2,3,4,5
 vardr schedule hello --every 3600
+vardr schedule watcher --continuous
+vardr schedule watcher --continuous --for 7d
 vardr pause hello
 vardr resume hello
 vardr remove hello
@@ -163,7 +166,7 @@ The official verification key and release endpoint are compiled into the binary.
 }
 ```
 
-The scheduler checks at most once per day at or after that local time, verifies the update's signature and executable version, atomically replaces the binary, and restarts when its own workers are idle. Update failures are saved in `updates.json` and exposed by `status`; they do not stop task dispatch. `update --install` is available with the scheduler stopped. No release published yet is treated as no available update.
+The scheduler checks at most once per day at or after that local time, verifies the update's signature and executable version, atomically replaces the binary, and restarts when none of its scheduled runs or failure investigations is in progress; once installed, it dispatches no new runs or investigations while it waits. Continuous jobs' processes are stopped for the restart and started again by the updated scheduler. Update failures are saved in `updates.json` and exposed by `status`; they do not stop task dispatch. `update --install` is available with the scheduler stopped. No release published yet is treated as no available update.
 
 ## Scope
 
