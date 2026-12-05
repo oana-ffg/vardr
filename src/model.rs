@@ -18,12 +18,19 @@ pub enum Schedule {
         #[serde(default)]
         weekdays: Vec<u32>,
     },
+    /// One supervised process, kept running while the job is enabled and restarted
+    /// when it exits. With `until`, it is stopped at that instant and not restarted.
+    Continuous {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<DateTime<Utc>>,
+    },
 }
 
 impl Schedule {
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Manual => (),
+            // A past `until` stays valid: an ended run window is a normal state.
+            Self::Manual | Self::Continuous { .. } => (),
             Self::Interval { seconds } => ensure!(
                 (10..=31_536_000).contains(seconds),
                 "interval must be 10 seconds to one year"
@@ -54,7 +61,8 @@ impl Schedule {
             return Ok(None);
         }
         Ok(match self {
-            Self::Manual => None,
+            // Continuous jobs are supervised, never dispatched as occurrences.
+            Self::Manual | Self::Continuous { .. } => None,
             Self::Interval { seconds } => {
                 let elapsed = (now - watermark).num_seconds();
                 let n = elapsed / *seconds as i64;
@@ -94,6 +102,12 @@ impl Schedule {
     }
 }
 
+impl Schedule {
+    pub fn is_continuous(&self) -> bool {
+        matches!(self, Self::Continuous { .. })
+    }
+}
+
 pub fn parse_time(value: &str) -> Result<NaiveTime> {
     let time = NaiveTime::parse_from_str(value, "%H:%M")?;
     ensure!(
@@ -103,7 +117,7 @@ pub fn parse_time(value: &str) -> Result<NaiveTime> {
     Ok(time)
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
     Command {
@@ -230,8 +244,11 @@ pub struct Job {
     pub schedule: Schedule,
     #[serde(default = "enabled")]
     pub enabled: bool,
+    /// Occurrence-based schedules only; continuous jobs have no occurrences.
     #[serde(default)]
     pub catch_up: bool,
+    /// One invocation's limit. A continuous process has none: it runs until it is
+    /// stopped or its schedule's `until` passes.
     #[serde(default = "timeout")]
     pub timeout_seconds: u64,
     #[serde(default)]
@@ -240,6 +257,14 @@ pub struct Job {
     pub revision: u64,
     #[serde(default)]
     pub updated_at: Option<DateTime<Utc>>,
+}
+
+impl Job {
+    /// Whether the scheduler keeps this job's process running at `now`.
+    pub fn supervised_at(&self, now: DateTime<Utc>) -> bool {
+        self.enabled
+            && matches!(self.schedule, Schedule::Continuous { until } if until.is_none_or(|until| now < until))
+    }
 }
 
 pub fn validate_id(id: &str) -> Result<()> {
@@ -269,6 +294,10 @@ impl Job {
         );
         self.schedule.validate()?;
         self.target.validate()?;
+        ensure!(
+            !self.schedule.is_continuous() || matches!(self.target, Target::Command { .. }),
+            "continuous jobs need a command target; agent and T3 targets run once per invocation"
+        );
         if !matches!(self.target, Target::Command { .. }) {
             ensure!(
                 !self.prompt.trim().is_empty(),
@@ -374,11 +403,36 @@ impl Outcome {
             remote: None,
         }
     }
+    /// A supervised process that Vardr ended deliberately; `reason` says why.
+    pub fn stopped(reason: impl ToString) -> Self {
+        Self {
+            status: "stopped".into(),
+            error: Some(reason.to_string()),
+            remote: None,
+        }
+    }
 }
 #[derive(Default, Deserialize, Serialize)]
 pub struct RuntimeState {
     pub watermark: Option<DateTime<Utc>>,
     pub last_investigation: Option<DateTime<Utc>>,
+    /// A continuous job's running process, recorded while it runs so that a
+    /// scheduler killed without cleanup can stop it after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised: Option<SupervisedProcess>,
+}
+/// Identifies one process group leader across PID reuse and reboots. Vardr
+/// signals a recorded group only while a live process still matches all of it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SupervisedProcess {
+    /// Also the process group ID: Vardr starts each command in its own group.
+    pub pid: u32,
+    /// The kernel's record of when the process started: microseconds since the
+    /// Unix epoch on macOS, clock ticks since boot on Linux.
+    pub start_time: u64,
+    /// Linux only: distinguishes boots, since its start time restarts at zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
 }
 #[derive(Default, Deserialize, Serialize)]
 pub struct ServiceState {

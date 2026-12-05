@@ -255,7 +255,7 @@ fn handle(store: &Store, request: &mut Request, workers: &mut Workers) -> Result
         }
         let Remove { id, revision } = serde_json::from_slice(&bytes)?;
         return if host == "local" {
-            store.remove(&id, Some(revision))?;
+            crate::supervisor::remove(store, &id, Some(revision))?;
             Ok(json!({"removed":id}))
         } else {
             crate::hosts::request(
@@ -278,8 +278,10 @@ fn handle(store: &Store, request: &mut Request, workers: &mut Workers) -> Result
             .to_string();
         // Lock before reading, as `runner::run` does, so a concurrent `remove` cannot
         // delete the job between the read and the run.
-        let lock = store.lock(&format!("run-{id}"))?;
+        let lock = store.lock(&format!("run-{id}"));
         let job = store.job(&id)?;
+        runner::ensure_runnable(&job)?;
+        let lock = lock?;
         job.validate()?;
         ensure!(
             !workers.tasks.contains_key(&id),

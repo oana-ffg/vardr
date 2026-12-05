@@ -57,9 +57,11 @@ impl Drop for Workers {
 }
 
 pub fn run(store: &Store, id: &str) -> Result<Run> {
-    let lock = store.lock(&format!("run-{id}"))?;
+    let lock = store.lock(&format!("run-{id}"));
     let job = store.job(id)?;
-    run_job(store, job, lock)
+    // A running continuous job holds its lock; name the reason, not the lock.
+    ensure_runnable(&job)?;
+    run_job(store, job, lock?)
 }
 
 pub fn run_scheduled(store: &Store, id: &str, revision: u64) -> Result<Option<Run>> {
@@ -93,7 +95,7 @@ pub fn run_scheduled(store: &Store, id: &str, revision: u64) -> Result<Option<Ru
     run_job(store, job, lock).map(Some)
 }
 
-fn new_record(job: &Job) -> Run {
+pub(crate) fn new_record(job: &Job) -> Run {
     Run {
         id: uuid::Uuid::new_v4().to_string(),
         job_id: job.id.clone(),
@@ -107,9 +109,25 @@ fn new_record(job: &Job) -> Run {
     }
 }
 
+/// A run's output file, and the older output a supervised process rotated out of it.
+pub(crate) const OUTPUT: &str = "output.log";
+pub(crate) const PREVIOUS_OUTPUT: &str = "output.previous.log";
+const EVIDENCE_BYTES: u64 = 16_384;
+
+/// Continuous jobs belong to the scheduler's supervisor, never to a one-shot run.
+pub(crate) fn ensure_runnable(job: &Job) -> Result<()> {
+    ensure!(
+        !job.schedule.is_continuous(),
+        "{} is continuous; the scheduler keeps it running while it is enabled (use `vardr resume`)",
+        job.id
+    );
+    Ok(())
+}
+
 pub(crate) fn run_job(store: &Store, job: Job, _lock: crate::store::Lock) -> Result<Run> {
     let id = job.id.as_str();
     job.validate()?;
+    ensure_runnable(&job)?;
     let settings = store.settings()?;
     let mut record = new_record(&job);
     store.record(&record)?;
@@ -119,7 +137,7 @@ pub(crate) fn run_job(store: &Store, job: Job, _lock: crate::store::Lock) -> Res
         &job.target,
         &job.prompt,
         &job.cwd,
-        &dir.join("output.log"),
+        &dir.join(OUTPUT),
         settings.log_limit_bytes,
         Duration::from_secs(job.timeout_seconds),
     )
@@ -130,72 +148,115 @@ pub(crate) fn run_job(store: &Store, job: Job, _lock: crate::store::Lock) -> Res
     // Persist the original failure before any optional investigation starts.
     record.finished_at = Some(Utc::now());
     store.record(&record)?;
-    if !matches!(
-        record.status.as_str(),
-        "succeeded" | "dispatched" | "dispatch_unknown" | "interrupted"
-    ) && !STOP.load(Ordering::Relaxed)
-        && let Some(investigation) = &job.investigation
-        && investigation.enabled
-    {
-        // Shared with scheduler cursor updates, preventing lost-state writes.
-        let _state_lock = store.transaction(&format!("state-{id}"))?;
-        let mut state = store.state(id)?;
-        let now = Utc::now();
-        let due = state
-            .last_investigation
-            .is_none_or(|last| (now - last).num_seconds() >= investigation.cooldown_seconds as i64);
-        if due {
-            state.last_investigation = Some(now);
-            store.save_state(id, &state)?;
-            drop(_state_lock);
-            record.investigation = Some(Box::new(Outcome {
-                status: "running".into(),
-                error: None,
-                remote: None,
-            }));
-            store.record(&record)?;
-            let mut evidence = Vec::new();
-            if let Ok(mut log) = fs::File::open(dir.join("output.log")) {
-                let length = log.metadata()?.len();
-                log.seek(SeekFrom::Start(length.saturating_sub(16_384)))?;
-                log.take(16_384).read_to_end(&mut evidence)?;
-            }
-            let outcome = match fresh_fence(&evidence) {
-                Ok(fence) => {
-                    let prompt = investigation_prompt(
-                        &job,
-                        &record,
-                        &store.root.join("jobs").join(format!("{id}.json")),
-                        &dir,
-                        &evidence,
-                        &fence,
-                    );
-                    agents::investigate(
-                        &investigation.target,
-                        &prompt,
-                        &job.cwd,
-                        &dir.join("investigation.log"),
-                        settings.log_limit_bytes,
-                        Duration::from_secs(investigation.timeout_seconds),
-                    )
-                    .unwrap_or_else(|e| Outcome::failed(format!("{e:#}")))
-                }
-                // A colliding marker would let job output close the fence. Stop
-                // instead of sending one; the original failure stays on the run.
-                Err(error) => Outcome::failed(format!("{error:#}")),
-            };
-            record.investigation = Some(Box::new(outcome));
-        } else {
-            record.investigation = Some(Box::new(Outcome {
-                status: "cooldown".into(),
-                error: None,
-                remote: None,
-            }));
-        }
+    if let Some(investigation) = claim_investigation(store, &job, &mut record)? {
+        let outcome = investigate(
+            store,
+            &job,
+            &record,
+            &investigation,
+            settings.log_limit_bytes,
+        )?;
+        record.investigation = Some(Box::new(outcome));
         store.record(&record)?;
     }
     store.prune(id, settings.retained_runs)?;
     Ok(record)
+}
+
+/// Decide whether a finished run gets its job's investigator, respecting the
+/// per-job cooldown. A due attempt is recorded as running before it starts, which
+/// also protects the run from pruning; a cooldown is recorded on the run.
+pub(crate) fn claim_investigation(
+    store: &Store,
+    job: &Job,
+    record: &mut Run,
+) -> Result<Option<Investigation>> {
+    let Some(investigation) = job.investigation.as_ref().filter(|i| i.enabled) else {
+        return Ok(None);
+    };
+    if matches!(
+        record.status.as_str(),
+        "succeeded" | "dispatched" | "dispatch_unknown" | "interrupted" | "stopped"
+    ) || STOP.load(Ordering::Relaxed)
+    {
+        return Ok(None);
+    }
+    // Shared with scheduler cursor updates, preventing lost-state writes.
+    let state_lock = store.transaction(&format!("state-{}", job.id))?;
+    let mut state = store.state(&job.id)?;
+    let now = Utc::now();
+    let due = state
+        .last_investigation
+        .is_none_or(|last| (now - last).num_seconds() >= investigation.cooldown_seconds as i64);
+    if due {
+        state.last_investigation = Some(now);
+        store.save_state(&job.id, &state)?;
+    }
+    drop(state_lock);
+    record.investigation = Some(Box::new(Outcome {
+        status: if due { "running" } else { "cooldown" }.into(),
+        error: None,
+        remote: None,
+    }));
+    store.record(record)?;
+    Ok(due.then(|| investigation.clone()))
+}
+
+/// Run a claimed investigation. Its outcome is separate from the run's own result;
+/// the caller records it on the run.
+pub(crate) fn investigate(
+    store: &Store,
+    job: &Job,
+    record: &Run,
+    investigation: &Investigation,
+    log_limit: u64,
+) -> Result<Outcome> {
+    let dir = store.run_dir(&job.id, &record.id)?;
+    let evidence = output_tail(&dir, EVIDENCE_BYTES)?;
+    let outcome = match fresh_fence(&evidence) {
+        Ok(fence) => {
+            let prompt = investigation_prompt(
+                job,
+                record,
+                &store.root.join("jobs").join(format!("{}.json", job.id)),
+                &dir,
+                &evidence,
+                &fence,
+            );
+            agents::investigate(
+                &investigation.target,
+                &prompt,
+                &job.cwd,
+                &dir.join("investigation.log"),
+                log_limit,
+                Duration::from_secs(investigation.timeout_seconds),
+            )
+            .unwrap_or_else(|e| Outcome::failed(format!("{e:#}")))
+        }
+        // A colliding marker would let job output close the fence. Stop
+        // instead of sending one; the original failure stays on the run.
+        Err(error) => Outcome::failed(format!("{error:#}")),
+    };
+    Ok(outcome)
+}
+
+/// The newest `max` bytes of a run's output, including output rotated out of it.
+fn output_tail(dir: &std::path::Path, max: u64) -> Result<Vec<u8>> {
+    let mut evidence = Vec::new();
+    for name in [PREVIOUS_OUTPUT, OUTPUT] {
+        match fs::File::open(dir.join(name)) {
+            Ok(mut log) => {
+                let length = log.metadata()?.len();
+                log.seek(SeekFrom::Start(length.saturating_sub(max)))?;
+                log.take(max).read_to_end(&mut evidence)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let excess = evidence.len().saturating_sub(max as usize);
+    evidence.drain(..excess);
+    Ok(evidence)
 }
 
 /// The evidence fence carries a per-run nonce, so job output cannot print a
@@ -217,7 +278,7 @@ fn investigation_prompt(
         record.error.as_deref().unwrap_or("none"),
         definition.display(),
         dir.join("run.json").display(),
-        dir.join("output.log").display(),
+        dir.join(OUTPUT).display(),
         String::from_utf8_lossy(evidence)
     )
 }
@@ -259,40 +320,68 @@ pub fn logs(store: &Store, id: &str, investigation: bool) -> Result<String> {
     let name = if investigation {
         "investigation.log"
     } else {
-        "output.log"
+        OUTPUT
     };
     let latest = runs[0].id.clone();
     for run in &runs {
-        let path = store.run_dir(id, &run.id)?.join(name);
-        reject_symlinks(&path)?;
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let body = String::from_utf8_lossy(&bytes).into_owned();
-                if run.id == latest {
-                    return Ok(body);
-                }
-                let missing = if investigation {
-                    "investigation"
-                } else {
-                    "output"
-                };
-                return Ok(format!(
-                    "Showing run {} from {} (latest run had no {missing})\n{body}",
-                    run.id,
-                    run.started_at.to_rfc3339()
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("cannot read {}", path.display()));
-            }
+        let dir = store.run_dir(id, &run.id)?;
+        let Some(bytes) = (if investigation {
+            read_optional(&dir.join(name))?
+        } else {
+            read_output(&dir)?
+        }) else {
+            continue;
+        };
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        if run.id == latest {
+            return Ok(body);
         }
+        let missing = if investigation {
+            "investigation"
+        } else {
+            "output"
+        };
+        return Ok(format!(
+            "Showing run {} from {} (latest run had no {missing})\n{body}",
+            run.id,
+            run.started_at.to_rfc3339()
+        ));
     }
     if investigation {
         bail!("no retained run of {id} has an investigation log")
     }
     bail!("no retained run of {id} has output")
 }
+
+fn read_optional(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
+    reject_symlinks(path)?;
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+/// A run's output, including what a supervised process rotated into the previous
+/// file. That file is read first: a rotation between the two reads can then omit
+/// a chunk but never repeat one, and the instant between the rename and the new
+/// file still shows the rotated output.
+fn read_output(dir: &std::path::Path) -> Result<Option<Vec<u8>>> {
+    let previous = read_optional(&dir.join(PREVIOUS_OUTPUT))?;
+    let current = read_optional(&dir.join(OUTPUT))?;
+    Ok(match previous {
+        None => current,
+        Some(previous) => Some(
+            [
+                ROTATED_NOTICE.as_bytes(),
+                &previous,
+                &current.unwrap_or_default(),
+            ]
+            .concat(),
+        ),
+    })
+}
+const ROTATED_NOTICE: &str = "[Vardr: this log rotated at the output limit; anything older than what follows was discarded]\n";
 
 #[cfg(test)]
 mod tests {
@@ -326,6 +415,22 @@ mod tests {
         let fence = select_fence(evidence, || draws.next().unwrap()).unwrap();
         assert_eq!(fence, "fresh-token");
         assert!(!contains_slice(evidence, fence.as_bytes()));
+    }
+
+    #[test]
+    fn evidence_spans_rotated_output() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join(PREVIOUS_OUTPUT), "a".repeat(20_000)).unwrap();
+        fs::write(temp.path().join(OUTPUT), "b".repeat(1000)).unwrap();
+        let tail = output_tail(temp.path(), EVIDENCE_BYTES).unwrap();
+        assert_eq!(tail.len(), EVIDENCE_BYTES as usize);
+        assert!(tail.ends_with(&[b'b'; 1000]));
+        assert!(tail.starts_with(b"aaaa"));
+        fs::remove_file(temp.path().join(PREVIOUS_OUTPUT)).unwrap();
+        assert_eq!(
+            output_tail(temp.path(), EVIDENCE_BYTES).unwrap(),
+            [b'b'; 1000]
+        );
     }
 
     #[test]

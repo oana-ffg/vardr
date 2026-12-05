@@ -15,5 +15,6 @@ pub mod runner;
 pub mod scheduler;
 pub mod service;
 pub mod store;
+pub mod supervisor;
 pub mod ui;
 pub mod updates;

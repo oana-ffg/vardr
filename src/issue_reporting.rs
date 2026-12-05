@@ -249,6 +249,7 @@ impl RunDiagnostic {
             "dispatched" => "Dispatched",
             "dispatch_unknown" => "Dispatch outcome unknown",
             "skipped" => "Skipped",
+            "stopped" => "Stopped",
             _ => "Unknown outcome",
         };
         let exit_code = match run.status.as_str() {
