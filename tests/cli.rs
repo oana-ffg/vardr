@@ -742,7 +742,10 @@ fn status_lists_overdue_jobs_without_a_scheduler() {
         .unwrap();
     add("still-running", &hour, true, 5400);
     add("broken-state", &hour, true, 5400);
-    std::fs::write(home.join("state/broken-state.json"), "{").unwrap();
+    // Manual and continuous jobs have no occurrences, so their cursor is irrelevant.
+    for id in ["broken-state", "manual", "always-on"] {
+        std::fs::write(home.join(format!("state/{id}.json")), "{").unwrap();
+    }
     std::fs::write(home.join("jobs/broken-job.json"), "{").unwrap();
 
     let invoke = |args: &[&str]| {
@@ -791,7 +794,9 @@ fn status_lists_overdue_jobs_without_a_scheduler() {
     );
 
     // Checking does not move the schedule; starting the runs does.
-    std::fs::remove_file(home.join("state/broken-state.json")).unwrap();
+    for id in ["broken-state", "manual", "always-on"] {
+        std::fs::remove_file(home.join(format!("state/{id}.json"))).unwrap();
+    }
     std::fs::remove_file(home.join("jobs/broken-job.json")).unwrap();
     std::fs::write(
         home.join("config.json"),

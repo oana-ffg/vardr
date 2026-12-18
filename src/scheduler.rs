@@ -272,7 +272,9 @@ pub fn overdue(store: &Store, running: &[String]) -> Result<OverdueCheck> {
         ..Default::default()
     };
     for job in inventory.jobs {
-        if !job.enabled || running.contains(&job.id) {
+        let has_occurrences =
+            !matches!(job.schedule, Schedule::Manual | Schedule::Continuous { .. });
+        if !job.enabled || !has_occurrences || running.contains(&job.id) {
             continue;
         }
         let due = store
