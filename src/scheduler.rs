@@ -19,6 +19,10 @@ use std::{
 /// Seconds an occurrence may wait to start. After that it is skipped without
 /// `catch_up`, and reported as overdue for as long as it waits.
 const LATE_AFTER: i64 = 60;
+// Worker errors are keyed by plain job ID. IDs cannot contain a colon, so a job
+// named `updater` or `scheduler` cannot share these.
+const SCHEDULER_ERROR: &str = "service:scheduler";
+const UPDATER_ERROR: &str = "service:updater";
 
 /// Returns true after an idle automatic update, so main restarts the new binary.
 pub fn serve(store: &Store, once: bool) -> Result<bool> {
@@ -92,11 +96,11 @@ fn serve_loop_with_wait(store: &Store, once: bool, mut wait: impl FnMut() -> boo
                 !restart_for_update,
             ) {
                 Ok(job_errors) => {
-                    errors.remove("scheduler");
+                    errors.remove(SCHEDULER_ERROR);
                     errors.extend(job_errors);
                 }
                 Err(e) => {
-                    errors.insert("scheduler".into(), format!("{e:#}"));
+                    errors.insert(SCHEDULER_ERROR.into(), format!("{e:#}"));
                 }
             }
             errors.extend(
@@ -192,10 +196,10 @@ fn record_update_check(errors: &mut BTreeMap<String, String>, checked: Result<Au
     match checked {
         Ok(Automatic::NotDue) => (),
         Ok(Automatic::UpToDate | Automatic::Installed) => {
-            errors.remove("updater");
+            errors.remove(UPDATER_ERROR);
         }
         Err(e) => {
-            errors.insert("updater".into(), format!("{e:#}"));
+            errors.insert(UPDATER_ERROR.into(), format!("{e:#}"));
         }
     }
 }
@@ -408,12 +412,12 @@ mod tests {
 
     #[test]
     fn update_errors_clear_only_after_a_successful_check() {
-        let mut errors = BTreeMap::from([("job:other".to_string(), "kept".to_string())]);
+        let mut errors = BTreeMap::from([("updater".to_string(), "a job's error".to_string())]);
         record_update_check(&mut errors, Err(anyhow::anyhow!("offline")));
         record_update_check(&mut errors, Ok(Automatic::NotDue));
-        assert_eq!(errors["updater"], "offline");
+        assert_eq!(errors[UPDATER_ERROR], "offline");
         record_update_check(&mut errors, Ok(Automatic::UpToDate));
-        assert_eq!(errors.keys().collect::<Vec<_>>(), ["job:other"]);
+        assert_eq!(errors.keys().collect::<Vec<_>>(), ["updater"]);
     }
 
     #[test]

@@ -16,7 +16,13 @@ Output streams into a per-run file with a default 1 MiB cap. Remaining output is
 - Jobs compete by due time, oldest first. A manual run does not move the scheduled watermark.
 - Continuous jobs have no occurrences. Their run window's `until` is a wall-clock deadline stored in the definition, so restarts cannot reset it.
 
-`vardr status` lists `overdue` jobs: enabled jobs with an occurrence that has waited more than 60 seconds to start, as `{"id", "due_at"}`. It works this out from the definitions and schedule state when you run it, so it also works while the scheduler is stopped or stuck. A job whose previous run is still going is not listed. One waiting for a free `max_concurrency` slot is. An occurrence stops being overdue once the scheduler claims it; a claimed run that could not start is reported in `service.errors` instead. `due_at` is the latest occurrence that is more than 60 seconds late. `unchecked` names jobs whose definition or schedule state could not be read. An empty `overdue` does not mean that runs succeeded, that continuous jobs are running, or that nothing was skipped: a running scheduler skips a late `catch_up: false` occurrence, which is then no longer overdue.
+`vardr status` lists `overdue` jobs: enabled jobs with an occurrence that has waited more than 60 seconds to start, as `{"id", "due_at"}`. `due_at` is the latest such occurrence. `unchecked` names jobs whose definition or schedule state could not be read. Both are worked out from the definitions and schedule state when you run it, so they also work while the scheduler is stopped or stuck.
+
+- A job waiting for a free `max_concurrency` slot is listed. A job whose previous scheduled run is still going is not.
+- A manual run does not claim the scheduled occurrence. The job stays listed until the scheduler claims that occurrence, which it then records as skipped if the manual run is still going.
+- An occurrence stops being overdue once the scheduler claims it, even if the run then fails. A target that could not start is a failed run in `history`; an error before the run could be recorded is in `service.errors`.
+- Which scheduled runs are going comes from the scheduler's last report. A scheduler that hangs can hide those jobs for about 90 seconds, until `service_warning` marks the report stale.
+- An empty `overdue` does not mean that runs succeeded, that continuous jobs are running, or that nothing was skipped: a running scheduler skips a late `catch_up: false` occurrence, which is then no longer overdue.
 
 This is **at-most-once dispatch**, not exactly-once external effects. Dispatch intent is persisted before spawning. A crash between these steps can miss an invocation; a crash during a command can leave partial side effects. On scheduler restart, abandoned running records become `interrupted`; Vardr does not automatically retry them. Inspect effects before retrying a job that sends messages, purchases, or changes external systems.
 

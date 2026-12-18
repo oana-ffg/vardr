@@ -166,7 +166,7 @@ The official verification key and release endpoint are compiled into the binary.
 }
 ```
 
-The scheduler checks at most once per day at or after that local time, verifies the update's signature and executable version, atomically replaces the binary, and restarts when none of its scheduled runs or failure investigations is in progress; once installed, it dispatches no new runs or investigations while it waits. Continuous jobs' processes are stopped for the restart and started again by the updated scheduler. Update failures are saved in `updates.json` and exposed by `status` until a later check succeeds; they do not stop task dispatch. `update --install` is available with the scheduler stopped. No release published yet is treated as no available update.
+The scheduler checks at most once per day at or after that local time, verifies the update's signature and executable version, atomically replaces the binary, and restarts when none of its scheduled runs or failure investigations is in progress; once installed, it dispatches no new runs or investigations while it waits. Continuous jobs' processes are stopped for the restart and started again by the updated scheduler. Update failures are saved in `updates.json` and exposed by `status` until a later automatic check succeeds; they do not stop task dispatch. `update --install` is available with the scheduler stopped. No release published yet is treated as no available update.
 
 ## Scope
 
