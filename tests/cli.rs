@@ -691,3 +691,117 @@ fn status_and_dashboard_distinguish_final_reports_from_live_heartbeats() {
         }
     }
 }
+
+#[test]
+fn status_lists_overdue_jobs_without_a_scheduler() {
+    use chrono::{Duration, Utc};
+    use vardr::{
+        model::{Job, RuntimeState},
+        store::Store,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap().join("data");
+    let store = Store::open(home.clone()).unwrap();
+    let hour = json!({"type":"interval","seconds":3600});
+    let add = |id: &str, schedule: &Value, enabled: bool, age: i64| {
+        let job: Job = serde_json::from_value(json!({
+            "id":id, "name":id, "purpose":"Exercise the overdue check", "cwd":home,
+            "target":{"type":"command","argv":["/bin/echo","ran"]},
+            "schedule":schedule, "enabled":enabled, "catch_up":true
+        }))
+        .unwrap();
+        let mut job = store.save(job).unwrap();
+        // Saving stamps the schedule baseline; move it into the past.
+        job.updated_at = Some(Utc::now() - Duration::seconds(age));
+        let path = home.join(format!("jobs/{id}.json"));
+        std::fs::write(path, serde_json::to_vec(&job).unwrap()).unwrap();
+        job.updated_at.unwrap()
+    };
+    let baseline = add("late", &hour, true, 5400);
+    // Its latest occurrence is always under a minute old, however long it waits.
+    add(
+        "late-short-interval",
+        &json!({"type":"interval","seconds":10}),
+        true,
+        600,
+    );
+    add("in-grace", &hour, true, 3630);
+    add("not-due", &hour, true, 60);
+    add("paused", &hour, false, 5400);
+    add("manual", &json!({"type":"manual"}), true, 5400);
+    add("always-on", &json!({"type":"continuous"}), true, 5400);
+    add("already-started", &hour, true, 5400);
+    store
+        .save_state(
+            "already-started",
+            &RuntimeState {
+                watermark: Some(Utc::now() - Duration::seconds(1800)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    add("still-running", &hour, true, 5400);
+    add("broken-state", &hour, true, 5400);
+    std::fs::write(home.join("state/broken-state.json"), "{").unwrap();
+    std::fs::write(home.join("jobs/broken-job.json"), "{").unwrap();
+
+    let invoke = |args: &[&str]| {
+        let output = Command::new(bin())
+            .arg("--home")
+            .arg(&home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let status = || -> Value { serde_json::from_slice(&invoke(&["status"])).unwrap() };
+    let ids = |status: &Value| -> Vec<String> {
+        status["overdue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Only a live scheduler's report says that a job is still running.
+    let report = json!({"updated_at":Utc::now(),"pid":std::process::id(),"running":["still-running"],"errors":{}});
+    std::fs::write(home.join("service.json"), report.to_string()).unwrap();
+    let owner = store.lock("service").unwrap();
+    let live = status();
+    assert_eq!(ids(&live), ["late", "late-short-interval"]);
+    let late = live["overdue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["id"] == "late")
+        .unwrap();
+    assert_eq!(late["due_at"], json!(baseline + Duration::seconds(3600)));
+    let unchecked: Vec<_> = live["unchecked"].as_object().unwrap().keys().collect();
+    assert_eq!(unchecked, ["broken-job.json", "broken-state"]);
+    drop(owner);
+    assert_eq!(
+        ids(&status()),
+        ["late", "late-short-interval", "still-running"]
+    );
+
+    // Checking does not move the schedule; starting the runs does.
+    std::fs::remove_file(home.join("state/broken-state.json")).unwrap();
+    std::fs::remove_file(home.join("jobs/broken-job.json")).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        json!({"max_concurrency":8,"retained_runs":30,"log_limit_bytes":4096,"updates":{"automatic":false,"time":"00:00"}}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(ids(&status()).len(), 4);
+    invoke(&["serve", "--once"]);
+    let after = status();
+    assert_eq!(after["overdue"], json!([]));
+    assert_eq!(after["unchecked"], json!({}));
+    assert_eq!(store.runs("late").unwrap().len(), 1);
+}

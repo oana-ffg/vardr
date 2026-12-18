@@ -171,10 +171,17 @@ pub fn install(release: &Release) -> Result<()> {
     Ok(())
 }
 
-pub fn automatic(store: &Store) -> Result<bool> {
+/// What the scheduler's daily update check did.
+pub enum Automatic {
+    /// Disabled, or already attempted today.
+    NotDue,
+    UpToDate,
+    Installed,
+}
+pub fn automatic(store: &Store) -> Result<Automatic> {
     let settings = store.settings()?;
     if !settings.updates.automatic {
-        return Ok(false);
+        return Ok(Automatic::NotDue);
     }
     let path = store.root.join("updates.json");
     let mut state: UpdateState = if path.exists() {
@@ -188,7 +195,7 @@ pub fn automatic(store: &Store) -> Result<bool> {
             .last_attempt
             .is_some_and(|t| t.with_timezone(&Local).date_naive() >= now.date_naive())
     {
-        return Ok(false);
+        return Ok(Automatic::NotDue);
     }
     let _lock = store.lock("update")?;
     state.last_attempt = Some(Utc::now());
@@ -197,9 +204,9 @@ pub fn automatic(store: &Store) -> Result<bool> {
         if let Some(release) = check()? {
             install(&release)?;
             state.installed_version = Some(release.version);
-            Ok(true)
+            Ok(Automatic::Installed)
         } else {
-            Ok(false)
+            Ok(Automatic::UpToDate)
         }
     })();
     state.last_error = result

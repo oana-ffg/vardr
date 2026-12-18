@@ -4,16 +4,21 @@ use crate::{
     runner::{self, Workers},
     store::{self, Store},
     supervisor::{self, Supervisors},
-    updates,
+    updates::{self, Automatic},
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use std::{
     collections::BTreeMap,
     sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
 };
+
+/// Seconds an occurrence may wait to start. After that it is skipped without
+/// `catch_up`, and reported as overdue for as long as it waits.
+const LATE_AFTER: i64 = 60;
 
 /// Returns true after an idle automatic update, so main restarts the new binary.
 pub fn serve(store: &Store, once: bool) -> Result<bool> {
@@ -105,18 +110,14 @@ fn serve_loop_with_wait(store: &Store, once: bool, mut wait: impl FnMut() -> boo
             // investigations do, as one-shot runs and their investigations do.
             let idle = workers.tasks.is_empty() && !supervisors.investigating();
             if idle && !restart_for_update && !once {
-                match updates::automatic(store) {
-                    Ok(true) => {
-                        // An investigation may have started during the download.
-                        // Let it finish rather than wait for it while blocked.
-                        restart_for_update = true;
-                        supervisors.hold_investigations();
-                    }
-                    Ok(false) => (),
-                    Err(e) => {
-                        errors.insert("updater".into(), format!("{e:#}"));
-                    }
+                let checked = updates::automatic(store);
+                if let Ok(Automatic::Installed) = checked {
+                    // An investigation may have started during the download.
+                    // Let it finish rather than wait for it while blocked.
+                    restart_for_update = true;
+                    supervisors.hold_investigations();
                 }
+                record_update_check(&mut errors, checked);
             }
             if restart_for_update && workers.tasks.is_empty() && !supervisors.investigating() {
                 for (id, result) in supervisors.finish("scheduler restarting to apply an update") {
@@ -186,6 +187,18 @@ fn record_result(errors: &mut BTreeMap<String, String>, id: String, result: Resu
         }
     }
 }
+/// An update error stays reported until a later check succeeds.
+fn record_update_check(errors: &mut BTreeMap<String, String>, checked: Result<Automatic>) {
+    match checked {
+        Ok(Automatic::NotDue) => (),
+        Ok(Automatic::UpToDate | Automatic::Installed) => {
+            errors.remove("updater");
+        }
+        Err(e) => {
+            errors.insert("updater".into(), format!("{e:#}"));
+        }
+    }
+}
 /// One pass over the job definitions: dispatch due occurrences if `dispatch`, and,
 /// unless this is a `--once` pass, keep continuous jobs running.
 fn scan(
@@ -230,6 +243,47 @@ pub(crate) fn due_by(
     let watermark = state.watermark.map_or(baseline, |w| w.max(baseline));
     job.schedule.due(watermark, until)
 }
+#[derive(Serialize)]
+pub struct Overdue {
+    pub id: String,
+    /// The latest occurrence that should have started by now.
+    pub due_at: DateTime<Utc>,
+}
+#[derive(Default, Serialize)]
+pub struct OverdueCheck {
+    pub overdue: Vec<Overdue>,
+    /// Jobs whose definition or schedule state could not be read, and why.
+    pub unchecked: BTreeMap<String, String>,
+}
+/// Enabled jobs with an occurrence that has waited over `LATE_AFTER` seconds to
+/// start. Reads the definitions and cursors itself, so it also holds while the
+/// scheduler is stopped, stuck or not dispatching. A job in `running` is left out:
+/// its next occurrence waits for the current run by design.
+pub fn overdue(store: &Store, running: &[String]) -> Result<OverdueCheck> {
+    let inventory = store.jobs()?;
+    let now = Utc::now();
+    let until = now - chrono::Duration::seconds(LATE_AFTER);
+    let mut check = OverdueCheck {
+        unchecked: inventory.errors,
+        ..Default::default()
+    };
+    for job in inventory.jobs {
+        if !job.enabled || running.contains(&job.id) {
+            continue;
+        }
+        let due = store
+            .state(&job.id)
+            .and_then(|state| due_by(&job, &state, now, until));
+        match due {
+            Ok(Some(due_at)) => check.overdue.push(Overdue { id: job.id, due_at }),
+            Ok(None) => (),
+            Err(e) => {
+                check.unchecked.insert(job.id, format!("{e:#}"));
+            }
+        }
+    }
+    Ok(check)
+}
 fn dispatch_due(
     store: &Store,
     workers: &mut Workers,
@@ -254,7 +308,7 @@ fn dispatch_due(
             }
             let mut state = store.state(&job.id)?;
             if let Some(due) = due_by(&job, &state, now, now)? {
-                if !job.catch_up && (now - due).num_seconds() > 60 {
+                if !job.catch_up && (now - due).num_seconds() > LATE_AFTER {
                     state.watermark = Some(due);
                     store.save_state(&job.id, &state)?;
                 } else {
@@ -351,6 +405,16 @@ fn recover_interrupted(store: &Store) -> Result<BTreeMap<String, String>> {
 mod tests {
     use super::*;
     use crate::store::{metrics, write_json};
+
+    #[test]
+    fn update_errors_clear_only_after_a_successful_check() {
+        let mut errors = BTreeMap::from([("job:other".to_string(), "kept".to_string())]);
+        record_update_check(&mut errors, Err(anyhow::anyhow!("offline")));
+        record_update_check(&mut errors, Ok(Automatic::NotDue));
+        assert_eq!(errors["updater"], "offline");
+        record_update_check(&mut errors, Ok(Automatic::UpToDate));
+        assert_eq!(errors.keys().collect::<Vec<_>>(), ["job:other"]);
+    }
 
     #[test]
     fn idle_heartbeat_performs_no_syncs() {
