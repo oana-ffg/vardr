@@ -70,7 +70,7 @@ def main():
                     raise ValueError("Linux binary differs from the exact main candidate run")
             verify_apple(directory, os.environ["APPLE_TEAM_ID"])
         elif args.command == "sign":
-            # The old updater key is Actions-only. Apple authority is never supplied here.
+            # Updates are signed only here. Apple authority is never supplied here.
             if not os.environ.get("TAURI_SIGNING_PRIVATE_KEY"):
                 raise ValueError("Existing Vardr updater key is missing")
             for name in sorted(update_names()):
