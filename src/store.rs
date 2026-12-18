@@ -319,7 +319,10 @@ impl Store {
     pub fn state(&self, id: &str) -> Result<RuntimeState> {
         validate_id(id)?;
         let p = self.root.join("state").join(format!("{id}.json"));
-        if p.exists() {
+        // An unreadable cursor must not pass for a job that never ran.
+        if p.try_exists()
+            .with_context(|| format!("cannot read {}", p.display()))?
+        {
             read_json(&p)
         } else {
             Ok(RuntimeState::default())

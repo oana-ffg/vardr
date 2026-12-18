@@ -725,7 +725,7 @@ fn status_lists_overdue_jobs_without_a_scheduler() {
         true,
         600,
     );
-    add("in-grace", &hour, true, 3630);
+    add("in-grace", &hour, true, 3601);
     add("not-due", &hour, true, 60);
     add("paused", &hour, false, 5400);
     add("manual", &json!({"type":"manual"}), true, 5400);
