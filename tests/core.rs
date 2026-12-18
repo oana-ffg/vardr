@@ -76,6 +76,19 @@ fn daily_respects_timezone_weekdays_and_dst() {
         Some(first)
     );
     assert_eq!(daily.due(first, at("2026-10-25T02:00:00Z")).unwrap(), None);
+    // A weekly slot missed before a nonexistent one is still the latest.
+    let sundays = Schedule::Daily {
+        time: "02:30".into(),
+        timezone: "Europe/Copenhagen".into(),
+        weekdays: vec![7],
+    };
+    let missed = at("2026-03-22T01:30:00Z");
+    let after_gap = at("2026-04-04T20:00:00Z");
+    assert_eq!(
+        sundays.due(at("2026-03-21T00:00:00Z"), after_gap).unwrap(),
+        Some(missed)
+    );
+    assert_eq!(sundays.due(missed, after_gap).unwrap(), None);
     let weekdays = Schedule::Daily {
         time: "09:00".into(),
         timezone: "Europe/Copenhagen".into(),
@@ -87,6 +100,22 @@ fn daily_respects_timezone_weekdays_and_dst() {
             .unwrap(),
         None
     );
+}
+#[cfg(unix)]
+#[test]
+fn unreadable_schedule_state_is_an_error_not_a_job_that_never_ran() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_temp, store) = store();
+    store
+        .save_state("test-job", &RuntimeState::default())
+        .unwrap();
+    let dir = store.root.join("state");
+    let readable = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let state = store.state("test-job");
+    fs::set_permissions(&dir, readable).unwrap();
+    assert!(state.is_err());
+    assert!(store.state("test-job").is_ok());
 }
 #[test]
 fn revisions_prevent_lost_updates() {

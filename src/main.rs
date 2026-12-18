@@ -405,6 +405,7 @@ fn entry(cli: Cli) -> Result<()> {
         Commands::Status => {
             let report = vardr::heartbeat::read(&store)?;
             let state = report.current();
+            let check = scheduler::overdue(&store, state.map_or(&[], |s| &s.running))?;
             let running = report.running;
             let updater = store.root.join("updates.json");
             let updates: Option<serde_json::Value> = if updater.exists() {
@@ -413,7 +414,7 @@ fn entry(cli: Cli) -> Result<()> {
                 None
             };
             output(
-                &json!({"home":store.root,"service_running":running,"service":state,"service_warning":report.warning,"updates":updates,"settings":store.settings()?}),
+                &json!({"home":store.root,"service_running":running,"service":state,"service_warning":report.warning,"overdue":check.overdue,"unchecked":check.unchecked,"updates":updates,"settings":store.settings()?}),
             )?;
         }
         Commands::Discover { host } => {

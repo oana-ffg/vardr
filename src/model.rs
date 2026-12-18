@@ -77,7 +77,9 @@ impl Schedule {
                 let day = now.with_timezone(&tz).date_naive();
                 let clock = parse_time(time)?;
                 let mut latest = None;
-                for ago in 0..=7 {
+                // Two weeks: a weekly slot can fall in a skipped spring-forward hour,
+                // which leaves the one before it as the latest.
+                for ago in 0..=14 {
                     let date = day.checked_sub_days(Days::new(ago)).unwrap();
                     if !weekdays.is_empty()
                         && !weekdays.contains(&date.weekday().number_from_monday())
