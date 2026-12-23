@@ -1,14 +1,17 @@
 //! The desktop app as the scheduler sees it. The app updates itself while it is open. While
 //! it is closed, the scheduler asks it to install its own signed update without a window.
 use crate::{
-    process,
     store::{Store, read_json, write_json},
     updates::UpdateState,
 };
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
+    fs::{self, File},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -62,7 +65,7 @@ pub fn bundle(executable: &Path) -> Result<&Path> {
         .context("installed app bundle not found")
 }
 
-fn installed_version(executable: &Path) -> Result<semver::Version> {
+pub fn installed_version(executable: &Path) -> Result<semver::Version> {
     #[derive(Deserialize)]
     struct Info {
         #[serde(rename = "CFBundleShortVersionString")]
@@ -101,39 +104,80 @@ fn update_within(
     current: &semver::Version,
     open_app_timeout: Duration,
 ) -> Result<()> {
-    let result = process::capture(
-        &[
-            // The app must open the data directory this scheduler serves.
-            "/usr/bin/env".into(),
-            format!("VARDR_HOME={}", store.root.display()),
-            executable.to_string_lossy().into_owned(),
-            INSTALL_UPDATE.into(),
-        ],
-        &store.root,
-        64 * 1024,
-        INSTALL_TIMEOUT,
-    );
+    let started = Utc::now();
+    let log = store.root.join("desktop-update.log");
+    let status = run_updater(store, executable, &log)?;
     let deadline = Instant::now() + open_app_timeout;
-    let installed = loop {
-        let installed = installed_version(executable)?;
-        if installed >= *current || result.is_err() || Instant::now() >= deadline {
-            break installed;
+    let (installed, reported) = loop {
+        // Unreadable for an instant where the file system cannot swap bundles atomically.
+        let installed = installed_version(executable);
+        if installed.as_ref().is_ok_and(|version| version >= current) {
+            return Ok(());
+        }
+        let reported = reported_error(store, started)?;
+        if reported.is_some() || !status.success() || Instant::now() >= deadline {
+            break (installed?, reported);
         }
         thread::sleep(Duration::from_secs(1));
     };
-    if installed >= *current {
-        return Ok(());
-    }
-    let updates = store.root.join("desktop-updates.json");
-    let reported = if updates.exists() {
-        read_json::<UpdateState>(&updates)?.last_error
-    } else {
-        None
+    let cause = match reported {
+        Some(error) => error,
+        None => match fs::read_to_string(&log)?.trim() {
+            "" => format!("the app reported no error ({status})"),
+            printed => printed.to_owned(),
+        },
     };
-    let cause = reported
-        .or_else(|| result.err().map(|error| format!("{error:#}")))
-        .unwrap_or_else(|| "the app reported no error".into());
     anyhow::bail!("Vardr.app is still {installed} after updating to {current}: {cause}")
+}
+
+/// Start the app to update itself, and wait for it. It writes to a file and has its own
+/// process group, so it finishes replacing the bundle even if this scheduler stops.
+fn run_updater(store: &Store, executable: &Path, log: &Path) -> Result<ExitStatus> {
+    let output = File::create(log).with_context(|| format!("cannot write {}", log.display()))?;
+    let mut updater = Command::new(executable)
+        .arg(INSTALL_UPDATE)
+        // The app must open the data directory this scheduler serves.
+        .env("VARDR_HOME", &store.root)
+        .current_dir(&store.root)
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output)
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("cannot start {}", executable.display()))?;
+    wait_for(&mut updater, INSTALL_TIMEOUT)
+}
+
+fn wait_for(updater: &mut Child, timeout: Duration) -> Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = updater.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            updater.kill()?;
+            updater.wait()?;
+            anyhow::bail!(
+                "Vardr.app did not finish updating within {} seconds",
+                timeout.as_secs()
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The error the app recorded for an update attempt made since `started`.
+fn reported_error(store: &Store, started: DateTime<Utc>) -> Result<Option<String>> {
+    let path = store.root.join("desktop-updates.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let record: UpdateState = read_json(&path)?;
+    Ok(record.last_error.filter(|_| {
+        record
+            .last_attempt
+            .is_some_and(|attempt| attempt >= started)
+    }))
 }
 
 #[cfg(all(test, unix))]
@@ -198,31 +242,50 @@ mod tests {
         assert_eq!(outdated(&app.store, &current).unwrap(), None);
     }
 
+    /// A script that records `error` for an update attempt, as the app does.
+    fn record(error: &str, attempt: DateTime<Utc>) -> String {
+        let state = UpdateState {
+            last_attempt: Some(attempt),
+            last_error: Some(error.into()),
+            ..Default::default()
+        };
+        format!(
+            "echo '{}' > \"$VARDR_HOME/desktop-updates.json\"",
+            serde_json::to_string(&state).unwrap()
+        )
+    }
+
     #[test]
     fn an_app_that_stays_outdated_is_an_error_with_its_cause() {
-        let app = fixture("exit 1");
         let current = version("0.8.0");
-        let failure = update(&app.store, &app.executable, &current).unwrap_err();
-        assert!(
-            failure.to_string().contains("still 0.7.0 after updating"),
-            "{failure}"
-        );
-        write_json(
-            &app.store.root.join("desktop-updates.json"),
-            &UpdateState {
-                last_error: Some("signature mismatch".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let failure = update(&app.store, &app.executable, &current).unwrap_err();
-        assert!(
-            failure.to_string().ends_with("signature mismatch"),
-            "{failure}"
-        );
-        // Exiting cleanly without updating is no success either.
-        let app = fixture("exit 0");
-        assert!(update_within(&app.store, &app.executable, &current, Duration::ZERO).is_err());
+        let failure = |script: &str, timeout: Duration| {
+            let app = fixture(script);
+            update_within(&app.store, &app.executable, &current, timeout)
+                .unwrap_err()
+                .to_string()
+        };
+        let failed = failure("exit 1", OPEN_APP_TIMEOUT);
+        assert!(failed.contains("still 0.7.0 after updating"), "{failed}");
+        // Nothing recorded: what the app printed.
+        let failed = failure("echo 'data awaits migration' >&2; exit 1", OPEN_APP_TIMEOUT);
+        assert!(failed.ends_with("data awaits migration"), "{failed}");
+        // An open app takes the request and exits this process cleanly, then records its
+        // failure. That ends the wait.
+        let later = Utc::now() + chrono::Duration::days(1);
+        let failed = failure(&record("signature mismatch", later), OPEN_APP_TIMEOUT);
+        assert!(failed.ends_with("signature mismatch"), "{failed}");
+        // An earlier attempt's error does not explain this one.
+        let earlier = Utc::now() - chrono::Duration::days(1);
+        let failed = failure(&record("old failure", earlier), Duration::ZERO);
+        assert!(!failed.contains("old failure"), "{failed}");
+    }
+
+    #[test]
+    fn a_hung_update_is_stopped() {
+        let mut hung = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let failure = wait_for(&mut hung, Duration::ZERO).unwrap_err();
+        assert!(failure.to_string().contains("did not finish"), "{failure}");
+        assert!(hung.try_wait().unwrap().is_some());
     }
 
     #[test]

@@ -308,4 +308,6 @@ function setupIssueReport(request, metadata) {
         render();
         send.focus();
     };
+    // Whether closing the page would lose something the user entered and has not sent.
+    return {hasDraft: () => !submitted && Object.values(details()).some(Boolean)};
 }

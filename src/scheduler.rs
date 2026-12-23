@@ -120,8 +120,10 @@ fn serve_loop_with_wait(store: &Store, once: bool, mut wait: impl FnMut() -> boo
             );
             // Continuous jobs never leave the scheduler idle, so they do not hold
             // back an update; they restart under the new binary. Their running
-            // investigations do, as one-shot runs and their investigations do.
-            let idle = workers.tasks.is_empty() && !supervisors.investigating();
+            // investigations do, as one-shot runs and their investigations do. So does
+            // the app's update: a restarted scheduler would start a second one.
+            let idle =
+                workers.tasks.is_empty() && !supervisors.investigating() && !app_update.running();
             if idle && !restart_for_update && !once {
                 let checked = updates::automatic(store);
                 if let Ok(Automatic::Installed) = checked {
@@ -208,8 +210,12 @@ fn record_result(errors: &mut BTreeMap<String, String>, id: String, result: Resu
 struct AppUpdate(Option<thread::JoinHandle<Result<()>>>);
 
 impl AppUpdate {
+    fn running(&self) -> bool {
+        self.0.is_some()
+    }
+
     fn start(&mut self, store: &Store, errors: &mut BTreeMap<String, String>) {
-        if self.0.is_some() {
+        if self.running() {
             return;
         }
         let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -494,7 +500,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            errors[APP_UPDATER_ERROR].contains("still 0.0.1"),
+            errors[APP_UPDATER_ERROR].contains("cannot start"),
             "{errors:?}"
         );
         info(env!("CARGO_PKG_VERSION"));

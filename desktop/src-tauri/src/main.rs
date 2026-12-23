@@ -39,6 +39,8 @@ struct Desktop {
     updating: AtomicBool,
     /// An update is installed, but this process still runs the previous version.
     restart_pending: AtomicBool,
+    /// The scheduler is being installed or removed.
+    changing_scheduler: AtomicBool,
     lifecycle: Mutex<Lifecycle>,
     update_stop: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
@@ -51,6 +53,7 @@ impl Desktop {
             server: Mutex::new(None),
             updating: AtomicBool::new(false),
             restart_pending: AtomicBool::new(false),
+            changing_scheduler: AtomicBool::new(false),
             lifecycle: Mutex::new(Lifecycle::Ready),
             update_stop: Mutex::new(None),
         }
@@ -344,6 +347,9 @@ fn menu_action(app: &AppHandle, id: &str) {
             if !confirmed {
                 return;
             }
+            app.state::<Desktop>()
+                .changing_scheduler
+                .store(true, Ordering::Relaxed);
             tauri::async_runtime::spawn_blocking(move || {
                 let state = app.state::<Desktop>();
                 let result = if installing {
@@ -351,6 +357,7 @@ fn menu_action(app: &AppHandle, id: &str) {
                 } else {
                     service::remove(&state.store)
                 };
+                state.changing_scheduler.store(false, Ordering::Relaxed);
                 if let Err(error) = result {
                     app.dialog()
                         .message(format!("Could not change the scheduler: {error:#}"))
@@ -468,7 +475,7 @@ fn setup_desktop(app: &mut tauri::App) -> Result<()> {
                 }
                 desktop_updates::check(handle.clone(), desktop_updates::Trigger::Timer);
                 if let Err(error) = desktop_updates::restart_if_unfocused(&handle) {
-                    eprintln!("Could not restart Vardr after its update: {error:#}");
+                    desktop_updates::restart_failed(&handle, &error);
                 }
                 true
             });
@@ -562,6 +569,11 @@ fn main() {
                 }
                 return;
             };
+            if app.get_webview_window("main").is_none() {
+                // Updating for the scheduler: there is no one to ask, and the bundle is swapped
+                // in one step, so ending early leaves a complete app.
+                return;
+            }
             let mut lifecycle = desktop.lifecycle.lock().unwrap();
             if *lifecycle == Lifecycle::Installing {
                 api.prevent_exit();

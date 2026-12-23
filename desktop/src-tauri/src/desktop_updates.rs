@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use chrono::{Local, Utc};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_updater::UpdaterExt;
@@ -72,12 +75,21 @@ async fn perform(app: &AppHandle, trigger: Trigger) -> Result<()> {
         return Ok(());
     }
     record.last_attempt = Some(Utc::now());
+    record.last_error = None;
     write_json(&path, &record)?;
     let result: Result<()> = async {
         let updater = app.updater_builder().timeout(std::time::Duration::from_secs(30)).build()?;
         match updater.check().await? {
             Some(update) => {
-                if record.installed_version.as_deref() != Some(update.version.as_str()) {
+                // The bundle on disk decides: an earlier check may have updated it already,
+                // and the user may have put an older copy back since.
+                let executable = std::env::current_exe()?;
+                if desktop_app::installed_version(&executable)?
+                    < semver::Version::parse(&update.version)?
+                {
+                    if !manual {
+                        ensure_replaceable(desktop_app::bundle(&executable)?)?;
+                    }
                     // Install the app bundle for its next launch; `restart_if_unfocused` may bring it forward.
                     {
                         let mut lifecycle = desktop.lifecycle.lock().unwrap();
@@ -87,10 +99,7 @@ async fn perform(app: &AppHandle, trigger: Trigger) -> Result<()> {
                     let installation: Result<()> = async {
                         let bytes = update.download(|_, _| {}, || {}).await?;
                         #[cfg(target_os = "macos")]
-                        {
-                            let executable = std::env::current_exe()?;
-                            crate::macos_update::verify_archive(desktop_app::bundle(&executable)?, &bytes)?;
-                        }
+                        crate::macos_update::verify_archive(desktop_app::bundle(&executable)?, &bytes)?;
                         update.install(bytes)?;
                         Ok(())
                     }.await;
@@ -113,6 +122,26 @@ async fn perform(app: &AppHandle, trigger: Trigger) -> Result<()> {
     result
 }
 
+/// The updater asks for an administrator password when it may not replace the bundle. Only
+/// an update the user asked for may do that.
+fn ensure_replaceable(bundle: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let folder = bundle.parent().context("the app bundle has no folder")?;
+    for path in [folder, bundle] {
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        if unsafe { libc::access(name.as_ptr(), libc::W_OK) } != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "cannot replace {} without an administrator; choose Check for Updates in Vardr",
+                    bundle.display()
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Set when the user opens Vardr while a windowless update is running.
 static OPEN_AFTER_UPDATE: AtomicBool = AtomicBool::new(false);
 
@@ -122,6 +151,10 @@ pub fn open_after_update() {
 
 /// Install a pending update for the scheduler, without a window, then exit.
 pub fn install_and_exit(app: AppHandle) {
+    // A second request must not start another installation beside this one.
+    app.state::<Desktop>()
+        .updating
+        .store(true, Ordering::Relaxed);
     tauri::async_runtime::spawn(async move {
         let mut code = 0;
         if let Err(error) = perform(&app, Trigger::Scheduler).await {
@@ -182,7 +215,7 @@ pub fn restart_if_unfocused(app: &AppHandle) -> Result<()> {
 
 /// The update is installed, so report why this process is still the old one and leave the
 /// restart to the user.
-fn restart_failed(app: &AppHandle, error: &anyhow::Error) {
+pub fn restart_failed(app: &AppHandle, error: &anyhow::Error) {
     let desktop = app.state::<Desktop>();
     desktop.restart_pending.store(false, Ordering::Relaxed);
     let message = format!("Installed the update, but could not restart Vardr: {error:#}");
@@ -201,17 +234,25 @@ fn restart_failed(app: &AppHandle, error: &anyhow::Error) {
 fn in_background(app: &AppHandle) -> bool {
     let desktop = app.state::<Desktop>();
     let ready = *desktop.lifecycle.lock().unwrap() == Lifecycle::Ready;
-    ready && desktop.activity.load(Ordering::Relaxed) == 0 && !app_active()
+    ready
+        && desktop.activity.load(Ordering::Relaxed) == 0
+        && !desktop.changing_scheduler.load(Ordering::Relaxed)
+        && !in_use()
 }
 
-/// Whether the user is in this app, including its dialogs and menus.
+/// Whether the user is in this app, or left one of its dialogs open. Those are sheets.
 #[cfg(target_os = "macos")]
-fn app_active() -> bool {
+fn in_use() -> bool {
     let main_thread = objc2::MainThreadMarker::new().expect("focus is read on the main thread");
-    objc2_app_kit::NSApplication::sharedApplication(main_thread).isActive()
+    let app = objc2_app_kit::NSApplication::sharedApplication(main_thread);
+    app.isActive()
+        || app
+            .windows()
+            .iter()
+            .any(|window| window.attachedSheet().is_some())
 }
 #[cfg(not(target_os = "macos"))]
-fn app_active() -> bool {
+fn in_use() -> bool {
     true
 }
 
@@ -223,6 +264,12 @@ fn relaunch(app: &AppHandle, focused: bool) -> Result<()> {
     open.arg("-n");
     if !focused {
         open.arg("-g");
+    }
+    // LaunchServices does not pass on this process's environment.
+    if let Some(home) = crate::explicit_home() {
+        let mut variable = std::ffi::OsString::from("VARDR_HOME=");
+        variable.push(home);
+        open.arg("--env").arg(variable);
     }
     open.arg(desktop_app::bundle(&executable)?);
     if !focused {
@@ -239,8 +286,9 @@ fn relaunch(app: &AppHandle, focused: bool) -> Result<()> {
         Ok(())
     });
     if let Err(error) = opened {
-        app.plugin(crate::single_instance_plugin())
-            .context("cannot restore the single-instance check")?;
+        if let Err(restore) = app.plugin(crate::single_instance_plugin()) {
+            anyhow::bail!("{error:#}; cannot restore the single-instance check: {restore:#}");
+        }
         return Err(error);
     }
     vardr::process::STOP.store(true, Ordering::Relaxed);
