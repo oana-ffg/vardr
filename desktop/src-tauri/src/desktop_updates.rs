@@ -14,7 +14,10 @@ use vardr::{
     updates::UpdateState,
 };
 
-use crate::{Desktop, Lifecycle};
+use crate::{
+    Desktop, Lifecycle,
+    dialogs::{self, ShowTracked},
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Trigger {
@@ -44,7 +47,7 @@ pub fn check(app: AppHandle, trigger: Trigger) {
             app.dialog()
                 .message(format!("Could not update Vardr: {error:#}"))
                 .title("Vardr update")
-                .show(|_| {});
+                .show_tracked(|_| {});
         }
         if let Some(state) = app.try_state::<Desktop>() {
             state.updating.store(false, Ordering::Relaxed);
@@ -109,15 +112,19 @@ async fn perform(app: &AppHandle, trigger: Trigger) -> Result<()> {
                 }
                 desktop.restart_pending.store(true, Ordering::Relaxed);
                 if manual {
-                    app.dialog().message(format!("Vardr {} is installed. Quit and reopen Vardr to use it. Your scheduler continues independently.", update.version)).title("Vardr updated").show(|_| {});
+                    app.dialog().message(format!("Vardr {} is installed. Quit and reopen Vardr to use it. Your scheduler continues independently.", update.version)).title("Vardr updated").show_tracked(|_| {});
                 }
             }
-            None if manual => app.dialog().message("You have the latest version of Vardr.").title("Vardr update").show(|_| {}),
+            None if manual => app.dialog().message("You have the latest version of Vardr.").title("Vardr update").show_tracked(|_| {}),
             None => {}
         }
         Ok(())
     }.await;
-    record.last_error = result.as_ref().err().map(|e| format!("{e:#}"));
+    if let Err(error) = &result {
+        // The scheduler counts only errors from after its request, which can arrive meanwhile.
+        record.last_attempt = Some(Utc::now());
+        record.last_error = Some(format!("{error:#}"));
+    }
     write_json(&path, &record)?;
     result
 }
@@ -237,22 +244,17 @@ fn in_background(app: &AppHandle) -> bool {
     ready
         && desktop.activity.load(Ordering::Relaxed) == 0
         && !desktop.changing_scheduler.load(Ordering::Relaxed)
-        && !in_use()
+        && !dialogs::any_open()
+        && !in_focus()
 }
 
-/// Whether the user is in this app, or left one of its dialogs open. Those are sheets.
 #[cfg(target_os = "macos")]
-fn in_use() -> bool {
+fn in_focus() -> bool {
     let main_thread = objc2::MainThreadMarker::new().expect("focus is read on the main thread");
-    let app = objc2_app_kit::NSApplication::sharedApplication(main_thread);
-    app.isActive()
-        || app
-            .windows()
-            .iter()
-            .any(|window| window.attachedSheet().is_some())
+    objc2_app_kit::NSApplication::sharedApplication(main_thread).isActive()
 }
 #[cfg(not(target_os = "macos"))]
-fn in_use() -> bool {
+fn in_focus() -> bool {
     true
 }
 
