@@ -1,4 +1,5 @@
 use crate::{
+    desktop_app,
     model::*,
     process::STOP,
     runner::{self, Workers},
@@ -23,6 +24,7 @@ const LATE_AFTER: i64 = 60;
 // named `updater` or `scheduler` cannot share these.
 const SCHEDULER_ERROR: &str = "service:scheduler";
 const UPDATER_ERROR: &str = "service:updater";
+const APP_UPDATER_ERROR: &str = "service:app-updater";
 
 /// Returns true after an idle automatic update, so main restarts the new binary.
 pub fn serve(store: &Store, once: bool) -> Result<bool> {
@@ -75,7 +77,14 @@ fn serve_loop_with_wait(store: &Store, once: bool, mut wait: impl FnMut() -> boo
     let mut last_reported = None;
     // An update is installed: dispatch nothing new, and restart once idle.
     let mut restart_for_update = false;
+    // Checked at startup, which includes the restart after the scheduler's own update, and
+    // again after each daily check that finds the scheduler current.
+    let mut app_update = AppUpdate::default();
+    if !once {
+        app_update.start(store, &mut errors);
+    }
     loop {
+        app_update.reap(&mut errors);
         for (id, result) in workers.reap() {
             record_result(&mut errors, id, result.map(|_| ()));
         }
@@ -111,8 +120,10 @@ fn serve_loop_with_wait(store: &Store, once: bool, mut wait: impl FnMut() -> boo
             );
             // Continuous jobs never leave the scheduler idle, so they do not hold
             // back an update; they restart under the new binary. Their running
-            // investigations do, as one-shot runs and their investigations do.
-            let idle = workers.tasks.is_empty() && !supervisors.investigating();
+            // investigations do, as one-shot runs and their investigations do. So does
+            // the app's update: a restarted scheduler would start a second one.
+            let idle =
+                workers.tasks.is_empty() && !supervisors.investigating() && !app_update.running();
             if idle && !restart_for_update && !once {
                 let checked = updates::automatic(store);
                 if let Ok(Automatic::Installed) = checked {
@@ -120,6 +131,9 @@ fn serve_loop_with_wait(store: &Store, once: bool, mut wait: impl FnMut() -> boo
                     // Let it finish rather than wait for it while blocked.
                     restart_for_update = true;
                     supervisors.hold_investigations();
+                }
+                if let Ok(Automatic::UpToDate) = checked {
+                    app_update.start(store, &mut errors);
                 }
                 record_update_check(&mut errors, checked);
             }
@@ -191,6 +205,42 @@ fn record_result(errors: &mut BTreeMap<String, String>, id: String, result: Resu
         }
     }
 }
+/// The desktop app's own update, run beside the scheduler because it can take minutes.
+#[derive(Default)]
+struct AppUpdate(Option<thread::JoinHandle<Result<()>>>);
+
+impl AppUpdate {
+    fn running(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn start(&mut self, store: &Store, errors: &mut BTreeMap<String, String>) {
+        if self.running() {
+            return;
+        }
+        let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+            .expect("the package version is semantic");
+        match desktop_app::outdated(store, &current) {
+            Ok(Some(executable)) => {
+                let store = store.clone();
+                self.0 = Some(thread::spawn(move || {
+                    desktop_app::update(&store, &executable, &current)
+                }));
+            }
+            checked => record_result(errors, APP_UPDATER_ERROR.into(), checked.map(|_| ())),
+        }
+    }
+
+    fn reap(&mut self, errors: &mut BTreeMap<String, String>) {
+        if let Some(update) = self.0.take_if(|update| update.is_finished()) {
+            let result = update
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the app update thread panicked")));
+            record_result(errors, APP_UPDATER_ERROR.into(), result);
+        }
+    }
+}
+
 /// An update error stays reported until a later check succeeds.
 fn record_update_check(errors: &mut BTreeMap<String, String>, checked: Result<Automatic>) {
     match checked {
@@ -420,6 +470,42 @@ mod tests {
         assert_eq!(errors[UPDATER_ERROR], "offline");
         record_update_check(&mut errors, Ok(Automatic::UpToDate));
         assert_eq!(errors.keys().collect::<Vec<_>>(), ["updater"]);
+    }
+
+    #[test]
+    fn app_update_errors_are_reported_until_a_later_check_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().canonicalize().unwrap().join("data")).unwrap();
+        let app = store.root.join("Vardr.app/Contents/MacOS/vardr-desktop");
+        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+        std::fs::write(&app, "not executable").unwrap();
+        let info = |version: &str| {
+            let plist = format!(
+                "<plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"
+            );
+            std::fs::write(store.root.join("Vardr.app/Contents/Info.plist"), plist).unwrap();
+        };
+        info("0.0.1");
+        desktop_app::DesktopApp {
+            executable: Some(app),
+            ..Default::default()
+        }
+        .save(&store)
+        .unwrap();
+        let mut errors = BTreeMap::new();
+        let mut update = AppUpdate::default();
+        update.start(&store, &mut errors);
+        while update.0.is_some() {
+            update.reap(&mut errors);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            errors[APP_UPDATER_ERROR].contains("cannot start"),
+            "{errors:?}"
+        );
+        info(env!("CARGO_PKG_VERSION"));
+        update.start(&store, &mut errors);
+        assert!(errors.is_empty() && update.0.is_none());
     }
 
     #[test]

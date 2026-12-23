@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod bridge;
+pub mod desktop_app;
 pub mod discovery;
 pub mod heartbeat;
 pub mod hosts;

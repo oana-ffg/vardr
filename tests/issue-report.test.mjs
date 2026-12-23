@@ -6,7 +6,7 @@ import {runInNewContext} from 'node:vm';
 
 const markup = readFileSync(new URL('../src/ui.html', import.meta.url), 'utf8');
 const script = readFileSync(new URL('../src/issue-report.js', import.meta.url), 'utf8');
-const apiScript = markup.slice(markup.indexOf('async function api('), markup.indexOf('\nsetupIssueReport('));
+const apiScript = markup.slice(markup.indexOf('async function api('), markup.indexOf('\nconst issueReport='));
 const endpoint = '/api/issue-report';
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -49,7 +49,7 @@ function dashboard(t, handle) {
         const result = await handle(path, body);
         return result instanceof Response ? result : Response.json(result);
     };
-    runInNewContext(script + '\n' + apiScript + '\nsetupIssueReport((path, body, options) => api(path, body, "local", options), metadata);', {
+    const {hasDraft} = runInNewContext(script + '\n' + apiScript + '\nsetupIssueReport((path, body, options) => api(path, body, "local", options), metadata);', {
         document, fetch, token: 'test-token',
         metadata: {project: 'vardr', appVersion: '0.5.2', os: 'macos aarch64'},
         window: new EventTarget(),
@@ -57,7 +57,7 @@ function dashboard(t, handle) {
         navigator: {clipboard: {writeText: async text => clipboard.push(text)}},
         Date, setTimeout, clearTimeout,
     });
-    return {control, clipboard, calls};
+    return {control, clipboard, calls, hasDraft};
 }
 
 test('diagnostics default off and a stale preview can never opt the user back in', async t => {
@@ -91,6 +91,20 @@ test('diagnostics default off and a stale preview can never opt the user back in
     control('issue-form').fire('submit');
     await flush();
     assert.match(control('issue-status').textContent, /was submitted/);
+});
+
+test('a draft is unsaved work until it is submitted', async t => {
+    const {control, hasDraft} = dashboard(t, () => ({state: 'submitted'}));
+    control('report-issue').fire('click');
+    assert.equal(hasDraft(), false);
+    control('issue-description').value = 'The dashboard froze.';
+    control('issue-close').fire('click');
+    assert.equal(hasDraft(), true);
+    control('issue-form').fire('submit');
+    await flush();
+    assert.match(control('issue-status').textContent, /was submitted/);
+    control('issue-close').fire('click');
+    assert.equal(hasDraft(), false);
 });
 
 test('retry waits, retains the exact preview and ID, and copies diagnostics separately', async t => {

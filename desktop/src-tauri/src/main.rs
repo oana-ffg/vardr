@@ -1,9 +1,11 @@
+mod attended;
 mod desktop_updates;
 #[cfg(target_os = "macos")]
 mod macos_update;
 mod update_timer;
 
 use anyhow::{Context, Result};
+use attended::{Hold, ShowAttended};
 use std::{
     path::PathBuf,
     sync::{
@@ -14,11 +16,12 @@ use std::{
 };
 use tauri::{
     AppHandle, Manager, RunEvent, WindowEvent,
-    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     webview::NewWindowResponse,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use vardr::{
+    desktop_app::{DesktopApp, INSTALL_UPDATE},
     migration, process, service,
     store::{Home, Store, resolve_home},
     ui::{Dashboard, ISSUE_TRACKER_URL},
@@ -36,9 +39,35 @@ struct Desktop {
     activity: Arc<AtomicUsize>,
     server: Mutex<Option<JoinHandle<()>>>,
     updating: AtomicBool,
+    /// An update is installed, but this process still runs the previous version.
+    restart_pending: AtomicBool,
     lifecycle: Mutex<Lifecycle>,
     update_stop: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
+
+impl Desktop {
+    fn new(store: Store) -> Self {
+        Self {
+            store,
+            activity: Arc::default(),
+            server: Mutex::new(None),
+            updating: AtomicBool::new(false),
+            restart_pending: AtomicBool::new(false),
+            lifecycle: Mutex::new(Lifecycle::Ready),
+            update_stop: Mutex::new(None),
+        }
+    }
+}
+
+/// Marks a launch that restarts an app nobody was using, so it must not take focus.
+const REOPENED: &str = "--reopened";
+
+fn has_argument(argument: &str) -> bool {
+    std::env::args_os().any(|given| given == argument)
+}
+
+/// The restart preference's menu item, to undo a change that could not be saved.
+struct RestartItem(CheckMenuItem<tauri::Wry>);
 
 /// Set while a migration runs; quitting then could stop it between steps.
 static MIGRATING: AtomicBool = AtomicBool::new(false);
@@ -98,7 +127,7 @@ fn offer_migration(app: &AppHandle) -> Result<()> {
         .message("This version of Vardr moves its data and scheduler to a new signed identity. Your automations, history, schedules and settings are kept. If a scheduled job is running, Vardr asks you to try again once it finishes.\n\nmacOS will ask again for permissions such as Full Disk Access and Automation.")
         .title("Move Vardr data")
         .buttons(MessageDialogButtons::OkCancelCustom("Move".into(), "Quit".into()))
-        .show(move |confirmed| {
+        .show_attended(move |confirmed| {
             if !confirmed {
                 app.exit(0);
                 return;
@@ -114,7 +143,7 @@ fn offer_migration(app: &AppHandle) -> Result<()> {
                         app.dialog()
                             .message(format!("Vardr's data moved. Before stopping, the scheduler had reported errors for {}; their last scheduled runs may not have happened. Details are kept in {}.", jobs.join(", "), migrated.home.join(migration::REPORTED).display()))
                             .title("Move Vardr data")
-                            .show(move |_| handle.restart());
+                            .show_attended(move |_| handle.restart());
                     }
                     Ok(_) => app.restart(),
                     Err(error) => {
@@ -122,7 +151,7 @@ fn offer_migration(app: &AppHandle) -> Result<()> {
                         app.dialog()
                             .message(format!("Could not move Vardr's data: {error:#}"))
                             .title("Move Vardr data")
-                            .show(move |_| handle.exit(0));
+                            .show_attended(move |_| handle.exit(0));
                     }
                 }
             });
@@ -143,11 +172,19 @@ fn helper() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn menus(app: &AppHandle) -> Result<()> {
+fn menus(app: &AppHandle, preferences: &DesktopApp) -> Result<()> {
     // Development bundles must not update themselves into the production app or
     // install/remove the production LaunchAgent, even with an explicit test home.
     let release = release_build(app);
     let updates = MenuItem::with_id(app, "updates", "Check for Updates…", release, None::<&str>)?;
+    let restart = CheckMenuItem::with_id(
+        app,
+        "restart",
+        "Restart to Update When Not in Focus",
+        release,
+        preferences.restart_to_update,
+        None::<&str>,
+    )?;
     let app_menu = Submenu::with_items(
         app,
         "Vardr",
@@ -155,6 +192,7 @@ fn menus(app: &AppHandle) -> Result<()> {
         &[
             &PredefinedMenuItem::about(app, Some("About Vardr"), None)?,
             &updates,
+            &restart,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::hide(app, None)?,
             &PredefinedMenuItem::hide_others(app, None)?,
@@ -218,6 +256,7 @@ fn menus(app: &AppHandle) -> Result<()> {
         app,
         &[&app_menu, &edit, &scheduler, &window],
     )?)?;
+    app.manage(RestartItem(restart));
     Ok(())
 }
 
@@ -226,7 +265,26 @@ fn menu_action(app: &AppHandle, id: &str) {
         return;
     };
     if id == "updates" {
-        desktop_updates::check(app.clone(), true);
+        desktop_updates::check(app.clone(), desktop_updates::Trigger::Menu);
+        return;
+    }
+    if id == "restart" {
+        // macOS has already changed the check mark.
+        let item = &app.state::<RestartItem>().0;
+        let saved = item.is_checked().map_err(Into::into).and_then(|checked| {
+            let mut preferences = DesktopApp::load(&desktop.store)?;
+            preferences.restart_to_update = checked;
+            preferences.save(&desktop.store)?;
+            anyhow::Ok(())
+        });
+        if let Err(error) = saved {
+            if let Ok(checked) = item.is_checked() {
+                let _ = item.set_checked(!checked);
+            }
+            app.dialog()
+                .message(format!("Could not save this setting: {error:#}"))
+                .show_attended(|_| {});
+        }
         return;
     }
     if id == "data" {
@@ -236,7 +294,7 @@ fn menu_action(app: &AppHandle, id: &str) {
         {
             app.dialog()
                 .message(format!("Could not open the data folder: {error}"))
-                .show(|_| {});
+                .show_attended(|_| {});
         }
         return;
     }
@@ -265,7 +323,7 @@ fn menu_action(app: &AppHandle, id: &str) {
         if let Err(error) = result {
             app.dialog()
                 .message(format!("Could not copy the CLI command: {error:#}"))
-                .show(|_| {});
+                .show_attended(|_| {});
         }
         return;
     }
@@ -284,10 +342,11 @@ fn menu_action(app: &AppHandle, id: &str) {
         .message(question)
         .title("Vardr scheduler")
         .buttons(MessageDialogButtons::OkCancel)
-        .show(move |confirmed| {
+        .show_attended(move |confirmed| {
             if !confirmed {
                 return;
             }
+            let changing_scheduler = Hold::new();
             tauri::async_runtime::spawn_blocking(move || {
                 let state = app.state::<Desktop>();
                 let result = if installing {
@@ -299,13 +358,29 @@ fn menu_action(app: &AppHandle, id: &str) {
                     app.dialog()
                         .message(format!("Could not change the scheduler: {error:#}"))
                         .title("Vardr scheduler")
-                        .show(|_| {});
+                        .show_attended(|_| {});
                 }
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.eval("document.getElementById('refresh').click()");
                 }
+                drop(changing_scheduler);
             });
         });
+}
+
+/// Serve the scheduler's request to update this closed app: no window, menu or Dock icon.
+fn setup_update(app: &tauri::App) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    app.handle()
+        .set_activation_policy(tauri::ActivationPolicy::Accessory)?;
+    anyhow::ensure!(
+        release_build(app.handle()),
+        "Vardr Dev does not install updates"
+    );
+    let root = data_directory(app.handle())?.context("Vardr's data awaits migration")?;
+    app.manage(Desktop::new(Store::open(root)?));
+    desktop_updates::install_and_exit(app.handle().clone());
+    Ok(())
 }
 
 fn setup_desktop(app: &mut tauri::App) -> Result<()> {
@@ -316,10 +391,21 @@ fn setup_desktop(app: &mut tauri::App) -> Result<()> {
     let dashboard = Dashboard::bind(0)?;
     let url: tauri::Url = dashboard.entry_url().parse()?;
     let origin = url.origin();
-    menus(app.handle())?;
+    let mut preferences = DesktopApp::load(&store)?;
+    if release_build(app.handle()) {
+        // Tells the scheduler which app to keep current while it is closed.
+        let executable = Some(std::env::current_exe()?);
+        if preferences.executable != executable {
+            preferences.executable = executable;
+            preferences.save(&store)?;
+        }
+    }
+    menus(app.handle(), &preferences)?;
     // Local HTTP remains authenticated; the page receives no Tauri IPC capabilities.
     let browser_handle = app.handle().clone();
-    tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+    let reopened = has_argument(REOPENED);
+    let window = tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        .focused(!reopened)
         .on_navigation(move |target| {
             if target.origin() == origin
                 || target.scheme() == "tauri"
@@ -347,12 +433,15 @@ fn setup_desktop(app: &mut tauri::App) -> Result<()> {
                         "Could not open GitHub Issues in your browser.\n\n{ISSUE_TRACKER_URL}"
                     ))
                     .title("Vardr")
-                    .show(|_| {});
+                    .show_attended(|_| {});
             }
             NewWindowResponse::Deny
         })
-        .build()?
-        .navigate(url)?;
+        .build()?;
+    window.navigate(url)?;
+    if !reopened {
+        window.set_focus()?;
+    }
     // The bound server queues the page's first request until `run` serves it. Starting
     // the thread only after every fallible step leaves no server behind on a setup error.
     let activity = dashboard.activity();
@@ -364,17 +453,15 @@ fn setup_desktop(app: &mut tauri::App) -> Result<()> {
                 .dialog()
                 .message(format!("Vardr’s dashboard stopped: {error:#}"))
                 .title("Vardr")
-                .show(|_| {});
+                .show_attended(|_| {});
         }
     });
     let (update_stop, update_shutdown) = std::sync::mpsc::channel();
     app.manage(Desktop {
-        store,
         activity,
         server: Mutex::new(Some(server)),
-        updating: AtomicBool::new(false),
-        lifecycle: Mutex::new(Lifecycle::Ready),
         update_stop: Mutex::new(Some(update_stop)),
+        ..Desktop::new(store)
     });
     if release_build(app.handle()) {
         let handle = app.handle().clone();
@@ -383,12 +470,30 @@ fn setup_desktop(app: &mut tauri::App) -> Result<()> {
                 if process::STOP.load(Ordering::Relaxed) {
                     return false;
                 }
-                desktop_updates::check(handle.clone(), false);
+                desktop_updates::check(handle.clone(), desktop_updates::Trigger::Timer);
+                if let Err(error) = desktop_updates::restart_if_unfocused(&handle) {
+                    desktop_updates::restart_failed(&handle, &error);
+                }
                 true
             });
         });
     }
     Ok(())
+}
+
+/// A second launch hands over to this process: another opening of the app, or the
+/// scheduler's request to update it.
+fn single_instance_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri_plugin_single_instance::init(|app, arguments, _| {
+        if arguments.iter().any(|argument| argument == INSTALL_UPDATE) {
+            desktop_updates::check(app.clone(), desktop_updates::Trigger::Scheduler);
+        } else if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.set_focus();
+        } else {
+            desktop_updates::open_after_update();
+        }
+    })
 }
 
 fn main() {
@@ -413,16 +518,22 @@ fn main() {
             std::env::set_var("PATH", path);
         }
     }
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }))
+    let builder = tauri::Builder::default();
+    // An interactive launch focuses its window itself; others must not take focus.
+    #[cfg(target_os = "macos")]
+    let builder = builder.activate_ignoring_other_apps(false);
+    let app = builder
+        .plugin(single_instance_plugin())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            if has_argument(INSTALL_UPDATE) {
+                if let Err(error) = setup_update(app) {
+                    eprintln!("Could not update Vardr: {error:#}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             // Tauri panics when a setup hook returns Err. On macOS that crosses
             // an Objective-C launch callback and aborts before the error is visible.
             if let Err(error) = setup_desktop(app) {
@@ -433,7 +544,7 @@ fn main() {
                     .message(message)
                     .title("Vardr could not start")
                     .buttons(MessageDialogButtons::OkCustom("Quit".into()))
-                    .show(move |_| handle.exit(1));
+                    .show_attended(move |_| handle.exit(1));
             }
             Ok(())
         })
@@ -451,18 +562,23 @@ fn main() {
             let Some(desktop) = app.try_state::<Desktop>() else {
                 if MIGRATING.load(Ordering::Relaxed) {
                     api.prevent_exit();
-                    app.dialog().message("Vardr is moving its data. It quits or restarts when finished.").title("Move Vardr data").show(|_| {});
+                    app.dialog().message("Vardr is moving its data. It quits or restarts when finished.").title("Move Vardr data").show_attended(|_| {});
                 }
                 return;
             };
+            if app.get_webview_window("main").is_none() {
+                // Updating for the scheduler: there is no one to ask, and the bundle is swapped
+                // in one step, so ending early leaves a complete app.
+                return;
+            }
             let mut lifecycle = desktop.lifecycle.lock().unwrap();
             if *lifecycle == Lifecycle::Installing {
                 api.prevent_exit();
-                app.dialog().message("An app update is being installed. Please quit once it finishes.").title("Vardr update").show(|_| {});
+                app.dialog().message("An app update is being installed. Please quit once it finishes.").title("Vardr update").show_attended(|_| {});
             } else if desktop.activity.load(Ordering::Relaxed) > 0 && !process::STOP.load(Ordering::Relaxed) {
                 api.prevent_exit();
                 let handle = app.clone();
-                app.dialog().message("A manually started job is still running. Quit and interrupt it? Scheduled jobs run independently and will continue.").title("Quit Vardr?").buttons(MessageDialogButtons::OkCancel).show(move |confirmed| {
+                app.dialog().message("A manually started job is still running. Quit and interrupt it? Scheduled jobs run independently and will continue.").title("Quit Vardr?").buttons(MessageDialogButtons::OkCancel).show_attended(move |confirmed| {
                     if confirmed { process::STOP.store(true, Ordering::Relaxed); handle.exit(0); }
                 });
             } else {
@@ -475,6 +591,10 @@ fn main() {
                 drop(desktop.update_stop.lock().unwrap().take());
             }
             if let Some(server) = app.try_state::<Desktop>().and_then(|desktop| desktop.server.lock().unwrap().take()) { let _ = server.join(); }
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } if app.get_webview_window("main").is_none() => {
+            desktop_updates::open_after_update();
         }
         _ => {}
     });

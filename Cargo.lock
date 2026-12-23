@@ -4788,7 +4788,7 @@ dependencies = [
 
 [[package]]
 name = "vardr"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4815,12 +4815,16 @@ dependencies = [
 
 [[package]]
 name = "vardr-desktop"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "chrono",
  "directories",
  "flate2",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "semver",
  "serde_json",
  "tar",
  "tauri",
