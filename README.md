@@ -4,7 +4,7 @@ Know what your automations do, why they exist, when they run, and what happened 
 
 Vardr is a lightweight Rust CLI and background runner with an optional native macOS app. Agents use the CLI; humans can use the app or local browser dashboard. Closing the app does not stop scheduled automations. MIT licensed.
 
-**Alpha, v0.8.0. Use at your own risk; please [open an issue](https://github.com/oana-ffg/vardr/issues) if something breaks.** macOS app; macOS and Linux CLI. No Electron runtime, Node runtime, database server, or always-open browser is needed. Agent processes run only when a task or failure investigation calls for them. Actual agent memory use depends on the chosen agent.
+**Alpha, v0.9.0. Use at your own risk; please [open an issue](https://github.com/oana-ffg/vardr/issues) if something breaks.** macOS app; macOS and Linux CLI. No Electron runtime, Node runtime, database server, or always-open browser is needed. Agent processes run only when a task or failure investigation calls for them. Actual agent memory use depends on the chosen agent.
 
 **Screenshots use synthetic demo data:** names, machines, schedules, run results, and logs are fictional. The macOS app and browser dashboard share this interface.
 
@@ -45,7 +45,7 @@ Download the Apple Silicon or Intel DMG from [GitHub Releases](https://github.co
 - **Scheduler → Start Scheduler at Login** installs and starts the independent background runner. Opening the app alone does not enable scheduled jobs.
 - **Scheduler → Open Data Folder** opens your private definitions, logs, and settings.
 - **Scheduler → Copy CLI Command** copies the exact bundled CLI command for this installation. Agents can also call `/Applications/Vardr.app/Contents/MacOS/vardr` directly.
-- **Vardr → Check for Updates** installs signed app updates for the next launch. Automatic checks follow the same daily update setting while the app is open. The headless scheduler updates its own standalone helper independently.
+- **Vardr → Check for Updates** installs signed app updates for the next launch. Automatic checks follow the same daily update setting while the app is open. Once an update is installed, the app restarts itself as soon as it is not in focus, with no unsaved edits, open dialogs or manually started jobs, and reopens its window in the background. Turn off **Vardr → Restart to Update When Not in Focus** to restart it yourself. The scheduler keeps a closed app current. The headless scheduler updates its own standalone helper independently.
 
 Closing the app releases its window and UI process. If a manually started UI job is still running, Vardr asks before interrupting it. Jobs owned by the independent scheduler continue. App and CLI use the same data directory; `VARDR_HOME` also works for an isolated app trial.
 
@@ -155,7 +155,7 @@ See [verification and current limits](docs/verification.md), [job definitions an
 
 ## Updates
 
-The official verification key and release endpoint are compiled into the binary. No signing-key setup is needed on users' machines. Automatic helper updates are enabled by default when `serve` runs. The app checks separately while open and records its results in `desktop-updates.json`. Edit the local `config.json` to change the time or disable them:
+The official verification key and release endpoint are compiled into the binary. No signing-key setup is needed on users' machines. Automatic helper updates are enabled by default when `serve` runs. The app checks separately while open and records its results in `desktop-updates.json`. If the closed app is older than the scheduler, the scheduler starts it without a window to install its own signed update, and reports an app that stays outdated in `status`. This needs the app to have been opened once since 0.9.0, which records its location in `desktop.json`. Edit the local `config.json` to change the time or disable them:
 
 ```json
 {
