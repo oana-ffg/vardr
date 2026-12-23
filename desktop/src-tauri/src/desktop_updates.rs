@@ -16,7 +16,7 @@ use vardr::{
 
 use crate::{
     Desktop, Lifecycle,
-    dialogs::{self, ShowTracked},
+    attended::{self, ShowAttended},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -47,7 +47,7 @@ pub fn check(app: AppHandle, trigger: Trigger) {
             app.dialog()
                 .message(format!("Could not update Vardr: {error:#}"))
                 .title("Vardr update")
-                .show_tracked(|_| {});
+                .show_attended(|_| {});
         }
         if let Some(state) = app.try_state::<Desktop>() {
             state.updating.store(false, Ordering::Relaxed);
@@ -112,10 +112,10 @@ async fn perform(app: &AppHandle, trigger: Trigger) -> Result<()> {
                 }
                 desktop.restart_pending.store(true, Ordering::Relaxed);
                 if manual {
-                    app.dialog().message(format!("Vardr {} is installed. Quit and reopen Vardr to use it. Your scheduler continues independently.", update.version)).title("Vardr updated").show_tracked(|_| {});
+                    app.dialog().message(format!("Vardr {} is installed. Quit and reopen Vardr to use it. Your scheduler continues independently.", update.version)).title("Vardr updated").show_attended(|_| {});
                 }
             }
-            None if manual => app.dialog().message("You have the latest version of Vardr.").title("Vardr update").show_tracked(|_| {}),
+            None if manual => app.dialog().message("You have the latest version of Vardr.").title("Vardr update").show_attended(|_| {}),
             None => {}
         }
         Ok(())
@@ -243,8 +243,7 @@ fn in_background(app: &AppHandle) -> bool {
     let ready = *desktop.lifecycle.lock().unwrap() == Lifecycle::Ready;
     ready
         && desktop.activity.load(Ordering::Relaxed) == 0
-        && !desktop.changing_scheduler.load(Ordering::Relaxed)
-        && !dialogs::any_open()
+        && !attended::in_progress()
         && !in_focus()
 }
 

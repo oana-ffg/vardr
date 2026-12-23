@@ -1,11 +1,11 @@
+mod attended;
 mod desktop_updates;
-mod dialogs;
 #[cfg(target_os = "macos")]
 mod macos_update;
 mod update_timer;
 
 use anyhow::{Context, Result};
-use dialogs::ShowTracked;
+use attended::{Hold, ShowAttended};
 use std::{
     path::PathBuf,
     sync::{
@@ -41,8 +41,6 @@ struct Desktop {
     updating: AtomicBool,
     /// An update is installed, but this process still runs the previous version.
     restart_pending: AtomicBool,
-    /// The scheduler is being installed or removed.
-    changing_scheduler: AtomicBool,
     lifecycle: Mutex<Lifecycle>,
     update_stop: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
@@ -55,7 +53,6 @@ impl Desktop {
             server: Mutex::new(None),
             updating: AtomicBool::new(false),
             restart_pending: AtomicBool::new(false),
-            changing_scheduler: AtomicBool::new(false),
             lifecycle: Mutex::new(Lifecycle::Ready),
             update_stop: Mutex::new(None),
         }
@@ -130,7 +127,7 @@ fn offer_migration(app: &AppHandle) -> Result<()> {
         .message("This version of Vardr moves its data and scheduler to a new signed identity. Your automations, history, schedules and settings are kept. If a scheduled job is running, Vardr asks you to try again once it finishes.\n\nmacOS will ask again for permissions such as Full Disk Access and Automation.")
         .title("Move Vardr data")
         .buttons(MessageDialogButtons::OkCancelCustom("Move".into(), "Quit".into()))
-        .show_tracked(move |confirmed| {
+        .show_attended(move |confirmed| {
             if !confirmed {
                 app.exit(0);
                 return;
@@ -146,7 +143,7 @@ fn offer_migration(app: &AppHandle) -> Result<()> {
                         app.dialog()
                             .message(format!("Vardr's data moved. Before stopping, the scheduler had reported errors for {}; their last scheduled runs may not have happened. Details are kept in {}.", jobs.join(", "), migrated.home.join(migration::REPORTED).display()))
                             .title("Move Vardr data")
-                            .show_tracked(move |_| handle.restart());
+                            .show_attended(move |_| handle.restart());
                     }
                     Ok(_) => app.restart(),
                     Err(error) => {
@@ -154,7 +151,7 @@ fn offer_migration(app: &AppHandle) -> Result<()> {
                         app.dialog()
                             .message(format!("Could not move Vardr's data: {error:#}"))
                             .title("Move Vardr data")
-                            .show_tracked(move |_| handle.exit(0));
+                            .show_attended(move |_| handle.exit(0));
                     }
                 }
             });
@@ -286,7 +283,7 @@ fn menu_action(app: &AppHandle, id: &str) {
             }
             app.dialog()
                 .message(format!("Could not save this setting: {error:#}"))
-                .show_tracked(|_| {});
+                .show_attended(|_| {});
         }
         return;
     }
@@ -297,7 +294,7 @@ fn menu_action(app: &AppHandle, id: &str) {
         {
             app.dialog()
                 .message(format!("Could not open the data folder: {error}"))
-                .show_tracked(|_| {});
+                .show_attended(|_| {});
         }
         return;
     }
@@ -326,7 +323,7 @@ fn menu_action(app: &AppHandle, id: &str) {
         if let Err(error) = result {
             app.dialog()
                 .message(format!("Could not copy the CLI command: {error:#}"))
-                .show_tracked(|_| {});
+                .show_attended(|_| {});
         }
         return;
     }
@@ -345,13 +342,11 @@ fn menu_action(app: &AppHandle, id: &str) {
         .message(question)
         .title("Vardr scheduler")
         .buttons(MessageDialogButtons::OkCancel)
-        .show_tracked(move |confirmed| {
+        .show_attended(move |confirmed| {
             if !confirmed {
                 return;
             }
-            app.state::<Desktop>()
-                .changing_scheduler
-                .store(true, Ordering::Relaxed);
+            let changing_scheduler = Hold::new();
             tauri::async_runtime::spawn_blocking(move || {
                 let state = app.state::<Desktop>();
                 let result = if installing {
@@ -359,16 +354,16 @@ fn menu_action(app: &AppHandle, id: &str) {
                 } else {
                     service::remove(&state.store)
                 };
-                state.changing_scheduler.store(false, Ordering::Relaxed);
                 if let Err(error) = result {
                     app.dialog()
                         .message(format!("Could not change the scheduler: {error:#}"))
                         .title("Vardr scheduler")
-                        .show_tracked(|_| {});
+                        .show_attended(|_| {});
                 }
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.eval("document.getElementById('refresh').click()");
                 }
+                drop(changing_scheduler);
             });
         });
 }
@@ -438,7 +433,7 @@ fn setup_desktop(app: &mut tauri::App) -> Result<()> {
                         "Could not open GitHub Issues in your browser.\n\n{ISSUE_TRACKER_URL}"
                     ))
                     .title("Vardr")
-                    .show_tracked(|_| {});
+                    .show_attended(|_| {});
             }
             NewWindowResponse::Deny
         })
@@ -458,7 +453,7 @@ fn setup_desktop(app: &mut tauri::App) -> Result<()> {
                 .dialog()
                 .message(format!("Vardr’s dashboard stopped: {error:#}"))
                 .title("Vardr")
-                .show_tracked(|_| {});
+                .show_attended(|_| {});
         }
     });
     let (update_stop, update_shutdown) = std::sync::mpsc::channel();
@@ -549,7 +544,7 @@ fn main() {
                     .message(message)
                     .title("Vardr could not start")
                     .buttons(MessageDialogButtons::OkCustom("Quit".into()))
-                    .show_tracked(move |_| handle.exit(1));
+                    .show_attended(move |_| handle.exit(1));
             }
             Ok(())
         })
@@ -567,7 +562,7 @@ fn main() {
             let Some(desktop) = app.try_state::<Desktop>() else {
                 if MIGRATING.load(Ordering::Relaxed) {
                     api.prevent_exit();
-                    app.dialog().message("Vardr is moving its data. It quits or restarts when finished.").title("Move Vardr data").show_tracked(|_| {});
+                    app.dialog().message("Vardr is moving its data. It quits or restarts when finished.").title("Move Vardr data").show_attended(|_| {});
                 }
                 return;
             };
@@ -579,11 +574,11 @@ fn main() {
             let mut lifecycle = desktop.lifecycle.lock().unwrap();
             if *lifecycle == Lifecycle::Installing {
                 api.prevent_exit();
-                app.dialog().message("An app update is being installed. Please quit once it finishes.").title("Vardr update").show_tracked(|_| {});
+                app.dialog().message("An app update is being installed. Please quit once it finishes.").title("Vardr update").show_attended(|_| {});
             } else if desktop.activity.load(Ordering::Relaxed) > 0 && !process::STOP.load(Ordering::Relaxed) {
                 api.prevent_exit();
                 let handle = app.clone();
-                app.dialog().message("A manually started job is still running. Quit and interrupt it? Scheduled jobs run independently and will continue.").title("Quit Vardr?").buttons(MessageDialogButtons::OkCancel).show_tracked(move |confirmed| {
+                app.dialog().message("A manually started job is still running. Quit and interrupt it? Scheduled jobs run independently and will continue.").title("Quit Vardr?").buttons(MessageDialogButtons::OkCancel).show_attended(move |confirmed| {
                     if confirmed { process::STOP.store(true, Ordering::Relaxed); handle.exit(0); }
                 });
             } else {
