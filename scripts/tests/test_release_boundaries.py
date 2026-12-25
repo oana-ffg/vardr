@@ -36,7 +36,7 @@ class ReleaseBoundaries(unittest.TestCase):
                     (app / "Info.plist").write_bytes(b"incomplete extraction")
                     raise ValueError("Extraction failed")
 
-            with patch("macos_release.sys.platform", "darwin"), \
+            with patch("macos_signing.sys.platform", "darwin"), \
                     patch.dict(os.environ, {"GITHUB_ACTIONS": ""}), \
                     patch("macos_release.reviewed_commit", return_value="reviewed"), \
                     patch("macos_release.require_candidate_run"), \

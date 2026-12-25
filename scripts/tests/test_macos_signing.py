@@ -6,20 +6,22 @@ import os
 from pathlib import Path
 import plistlib
 import stat
+import signal
 import sys
 import subprocess
 import tempfile
 import tarfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, call, patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from macos_signing import (APP, accepted, cleanup_preserving_error, extract_updater,
                           notarize, notary_command, pack_updater,
-                          remove_keychain, run, security, validate_candidate_archive,
-                          verify_publisher as verify)
+                          remove_keychain, run, security, sign, validate_candidate_archive,
+                          verify_entitlements, verify_publisher as verify)
+import macos_signing
 
 
 requires_directory_descriptors = unittest.skipUnless(
@@ -520,3 +522,221 @@ class LocalPublisherBoundaries(unittest.TestCase):
                 self.assertEqual(json.loads(log.with_suffix(".submission.json").read_text())["submission"]["status"], status)
                 if status == "Invalid":
                     self.assertEqual(json.loads(log.read_text()), {"issues": []})
+
+
+TEAM = "ABCDE12345"
+ENTITLEMENTS = {"com.apple.application-identifier": f"{TEAM}.com.example.app",
+                "keychain-access-groups": [f"{TEAM}.com.example.app", f"{TEAM}.com.example.ipc"]}
+
+
+class EntitlementsFixture(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        # macOS temporary paths go through /var, a link to /private/var.
+        self.root = Path(directory.name).resolve()
+        self.plist = self.root / "app.entitlements"
+        self.plist.write_bytes(plistlib.dumps(ENTITLEMENTS))
+        output = redirect_stdout(io.StringIO())
+        output.__enter__()
+        self.addCleanup(output.__exit__, None, None, None)
+
+    def invalid_entitlements(self):
+        link = self.root / "link.entitlements"
+        link.symlink_to(self.plist)
+        malformed = self.root / "malformed.entitlements"
+        malformed.write_bytes(b"not a plist")
+        array = self.root / "array.entitlements"
+        array.write_bytes(plistlib.dumps(["not a dictionary"]))
+        return [(self.root / "missing.entitlements", FileNotFoundError, "missing.entitlements"),
+                (link, ValueError, "regular file"),
+                (self.root, ValueError, "regular file"),
+                (malformed, ValueError, "Invalid entitlements plist"),
+                (array, ValueError, "Invalid entitlements plist")]
+
+
+class SigningTests(EntitlementsFixture):
+    base = ["/usr/bin/codesign", "--force", "--sign", "FINGERPRINT", "--keychain", "keychain",
+            "--identifier", "com.example.app", "--timestamp"]
+
+    def sign(self, embedded=b"", **options):
+        """Return the commands that sign() runs, with Apple's tools mocked."""
+        def command(*args):
+            return embedded if "--display" in args else b""
+        with patch("macos_signing.run", side_effect=command) as consumer, \
+                patch("macos_signing.verify_publisher") as self.publisher:
+            try:
+                sign("Example.app", "com.example.app", TEAM, ("keychain", "FINGERPRINT"), **options)
+            finally:
+                self.commands = [list(item.args) for item in consumer.call_args_list]
+        return self.commands
+
+    def test_default_signing_preserves_embedded_entitlements(self):
+        self.assertEqual(self.sign(), [[*self.base, "--options", "runtime",
+                                        "--preserve-metadata=entitlements", "Example.app"]])
+        self.publisher.assert_called_once_with("Example.app", "com.example.app", TEAM, runtime=True)
+
+    def test_signing_without_runtime_adds_no_options(self):
+        self.assertEqual(self.sign(runtime=False), [[*self.base, "Example.app"]])
+        self.publisher.assert_called_once_with("Example.app", "com.example.app", TEAM, runtime=False)
+
+    def test_explicit_entitlements_replace_embedded_ones_and_are_read_back(self):
+        commands = self.sign(embedded=plistlib.dumps(ENTITLEMENTS), entitlements=self.plist)
+        self.assertEqual(commands, [
+            [*self.base, "--options", "runtime", "--entitlements", self.plist, "Example.app"],
+            ["/usr/bin/codesign", "--display", "--entitlements", "-", "--xml", "Example.app"]])
+        self.publisher.assert_called_once_with("Example.app", "com.example.app", TEAM, runtime=True)
+
+    def test_different_or_missing_signed_entitlements_fail(self):
+        reordered = {**ENTITLEMENTS, "keychain-access-groups": ENTITLEMENTS["keychain-access-groups"][::-1]}
+        extra = {**ENTITLEMENTS, "com.apple.security.get-task-allow": True}
+        for embedded in [reordered, extra, {}]:
+            with self.subTest(embedded=embedded), self.assertRaisesRegex(ValueError, "differ from the supplied"):
+                self.sign(embedded=plistlib.dumps(embedded), entitlements=self.plist)
+        with self.assertRaisesRegex(ValueError, "Invalid embedded entitlements plist"):
+            self.sign(embedded=b"", entitlements=self.plist)
+
+    def test_invalid_entitlements_are_rejected_before_signing(self):
+        for path, error, message in self.invalid_entitlements():
+            with self.subTest(path=path.name), self.assertRaisesRegex(error, message):
+                self.sign(entitlements=path)
+            self.assertEqual(self.commands, [])
+
+    def test_entitlements_without_runtime_are_rejected_before_signing(self):
+        with self.assertRaisesRegex(ValueError, "require the hardened runtime"):
+            self.sign(runtime=False, entitlements=self.plist)
+        self.assertEqual(self.commands, [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS codesign")
+    def test_real_codesign_embeds_and_preserves_the_exact_entitlements(self):
+        source = self.root / "main.c"
+        binary = self.root / "probe"
+        source.write_text("int main(void) { return 0; }\n")
+        run("xcrun", "clang", source, "-o", binary)
+        # Ad hoc code has no publisher, so only that check is mocked.
+        identity = (self.root / "unused.keychain-db", "-")
+        with patch("macos_signing.verify_publisher"):
+            sign(binary, "com.example.app", TEAM, identity, entitlements=self.plist)
+            sign(binary, "com.example.app", TEAM, identity)
+        verify_entitlements(binary, ENTITLEMENTS)
+        with self.assertRaisesRegex(ValueError, "differ from the supplied"):
+            verify_entitlements(binary, {})
+
+
+class CommandLineTests(EntitlementsFixture):
+    credentials = ["--certificate", "public.cer", "--signing-key-entry", "signing/entry", "--team-id", TEAM]
+
+    def setUp(self):
+        super().setUp()
+        for context in [patch("macos_signing.sys.platform", "darwin"),
+                        patch.dict(os.environ, {"GITHUB_ACTIONS": ""})]:
+            context.start()
+            self.addCleanup(context.stop)
+        previous = Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, previous)
+
+    def main(self, *args):
+        with patch.object(sys, "argv", ["macos_signing.py", *map(str, args)]), \
+                redirect_stderr(io.StringIO()) as self.stderr:
+            macos_signing.main()
+
+    def sign(self, *args):
+        self.events = []
+
+        @contextmanager
+        def signing_identity(certificate, entry):
+            self.events.append(("open", certificate, entry))
+            try:
+                yield "keychain", "FINGERPRINT"
+            finally:
+                self.events.append("close")
+
+        def command(tool, *arguments):
+            self.events.append((tool, *arguments))
+            return plistlib.dumps(ENTITLEMENTS) if "--display" in arguments else b""
+
+        with patch("macos_signing.signing_identity", signing_identity), \
+                patch("macos_signing.run", side_effect=command), patch("macos_signing.verify_publisher"):
+            self.main("sign", *self.credentials, *args)
+
+    def codesign(self, name, identifier, *options):
+        return ("/usr/bin/codesign", "--force", "--sign", "FINGERPRINT", "--keychain", "keychain",
+                "--identifier", identifier, "--timestamp", *options, self.root / name)
+
+    def test_sign_binds_entitlements_to_the_preceding_target(self):
+        # Relative paths belong to the caller's directory, not the repository.
+        self.sign("--target", "First App.app", "com.example.first", "--entitlements", "app.entitlements",
+                  "--target", "second", "com.example.second")
+        self.assertEqual(self.events, [
+            ("open", self.root / "public.cer", "signing/entry"),
+            self.codesign("First App.app", "com.example.first", "--options", "runtime",
+                          "--entitlements", self.plist),
+            ("/usr/bin/codesign", "--display", "--entitlements", "-", "--xml", self.root / "First App.app"),
+            self.codesign("second", "com.example.second", "--options", "runtime",
+                          "--preserve-metadata=entitlements"),
+            "close"])
+
+    def test_sign_without_runtime(self):
+        self.sign("--no-runtime", "--target", "image.dmg", "com.example.installer")
+        self.assertEqual(self.events[1:-1], [self.codesign("image.dmg", "com.example.installer")])
+
+    def test_sign_rejects_any_invalid_entitlements_before_loading_credentials(self):
+        valid = ["--target", "first", "com.example.first", "--entitlements", self.plist]
+        for path, _, message in self.invalid_entitlements():
+            with self.subTest(path=path.name), self.assertRaisesRegex(SystemExit, message):
+                self.sign(*valid, "--target", "second", "com.example.second", "--entitlements", path)
+            self.assertEqual(self.events, [])
+        with self.assertRaisesRegex(SystemExit, "require the hardened runtime"):
+            self.sign("--no-runtime", *valid)
+        self.assertEqual(self.events, [])
+
+    def test_ambiguous_or_incomplete_arguments_are_usage_errors(self):
+        target = ["--target", "first", "com.example.first"]
+        entitlements = ["--entitlements", self.plist]
+        for args in [[], ["--target", "first"], [*entitlements, *target], [*target, *entitlements, *entitlements]]:
+            with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                self.sign(*args)
+            self.assertEqual(error.exception.code, 2)
+            self.assertEqual(self.events, [])
+        for args in [[], ["notarize", "--path", "app.zip"]]:
+            with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                self.main(*args)
+            self.assertEqual(error.exception.code, 2)
+
+    def test_notarize_submits_the_artifact_and_writes_its_receipt(self):
+        artifact = self.root / "app.zip"
+        artifact.write_bytes(b"public candidate")
+        response = subprocess.CompletedProcess([], 0, stdout=b'{"id": "submission", "status": "Accepted"}', stderr=b"")
+        with patch("macos_signing.notary_command", return_value=response) as command:
+            self.main("notarize", "--path", "app.zip", "--notary-entry", "notary/entry", "--log", "app.json")
+        self.assertEqual(command.call_args_list, [call(
+            "notary/entry", "submit", artifact, "--wait", "--timeout", ANY, "--output-format", "json")])
+        receipt = json.loads((self.root / "app.submission.json").read_text())
+        self.assertEqual((receipt["artifact"], receipt["submission"]["status"]), ("app.zip", "Accepted"))
+
+    def test_notarize_rejects_unusable_paths_before_loading_credentials(self):
+        (self.root / "Example.app").mkdir()
+        (self.root / "app.zip").write_bytes(b"public candidate")
+        with patch("macos_signing.gopass") as secret:
+            for path, log, message in [("Example.app", "app.json", "requires a ZIP"),
+                                       ("missing.zip", "app.json", "requires a ZIP"),
+                                       ("app.zip", "missing/app.json", "Missing directory")]:
+                with self.subTest(path=path, log=log), self.assertRaisesRegex(SystemExit, message):
+                    self.main("notarize", "--path", path, "--notary-entry", "entry", "--log", log)
+            secret.assert_not_called()
+
+    def test_ci_cannot_load_credentials(self):
+        (self.root / "app.zip").write_bytes(b"public candidate")
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), patch("macos_signing.gopass") as secret:
+            for args in [["sign", *self.credentials, "--target", "first", "com.example.first"],
+                         ["notarize", "--path", "app.zip", "--notary-entry", "entry", "--log", "app.json"]]:
+                with self.subTest(command=args[0]), self.assertRaisesRegex(SystemExit, "local Mac"):
+                    self.main(*args)
+            secret.assert_not_called()
+
+    def test_termination_closes_the_signing_identity(self):
+        with patch("macos_signing.sign", side_effect=lambda *_, **__: os.kill(os.getpid(), signal.SIGTERM)):
+            with self.assertRaisesRegex(SystemExit, "Interrupted by signal"):
+                self.sign("--target", "first", "com.example.first")
+        self.assertEqual(self.events[-1], "close")
