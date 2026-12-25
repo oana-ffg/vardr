@@ -1,6 +1,8 @@
 # Apple credential/archive primitives adapted from Ratatoskr (MIT, Oana Goge), reviewed a658212.
 """Local Apple signing; private inputs go from gopass to consumers in memory."""
+import argparse
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -10,16 +12,38 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import tarfile
+from typing import Optional
 import zipfile
 from xml.parsers.expat import ExpatError
 
 ROOT = Path(__file__).resolve().parent.parent
 APP = "Vardr.app"
+
+
+def require_local_mac():
+    if sys.platform != "darwin" or os.environ.get("GITHUB_ACTIONS"):
+        raise ValueError("Apple publisher signing must run on the local Mac")
+
+
+def interrupted(signum, _frame):
+    raise InterruptedError(f"Interrupted by signal {signum}; cleaning up credentials")
+
+
+@contextmanager
+def cleanup_on_signals():
+    """Turn termination signals into exceptions so credential containers are removed."""
+    handlers = {s: signal.signal(s, interrupted) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
 
 
 def run(*args, data=None, sensitive=False, pass_fds=(), env=None, timeout=None):
@@ -37,6 +61,16 @@ def run(*args, data=None, sensitive=False, pass_fds=(), env=None, timeout=None):
 
 def gopass(entry):
     return run("gopass", "show", "--noparsing", "--nofuzzysearch", entry, sensitive=True)
+
+
+def parse_plist(data, source):
+    try:
+        value = plistlib.loads(data)
+    except (AttributeError, ExpatError, IndexError, ValueError):
+        raise ValueError(f"Invalid {source} plist") from None
+    if not isinstance(value, dict):
+        raise ValueError(f"Invalid {source} plist")
+    return value
 
 
 @contextmanager
@@ -169,12 +203,35 @@ def accepted(result):
         raise ValueError("Apple did not accept the notarization submission")
 
 
-def sign(path, identifier, team, identity, *, runtime=True):
+def load_entitlements(path, *, runtime):
+    if not runtime:
+        raise ValueError("Explicit entitlements require the hardened runtime")
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise ValueError(f"Entitlements must be a regular file, not a link or directory: {path}")
+    return parse_plist(Path(path).read_bytes(), "entitlements")
+
+
+def verify_entitlements(path, expected):
+    embedded = run("/usr/bin/codesign", "--display", "--entitlements", "-", "--xml", path)
+    if parse_plist(embedded, "embedded entitlements") != expected:
+        raise ValueError(f"Signed entitlements differ from the supplied file: {path}")
+    print(f"Verified exact entitlements: {Path(path).name}")
+
+
+def sign(path, identifier, team, identity, *, runtime=True, entitlements=None):
+    """Sign and verify. Without explicit entitlements, runtime signing keeps the embedded ones."""
     keychain, fingerprint = identity
-    options = ["--options", "runtime", "--preserve-metadata=entitlements"] if runtime else []
+    options = ["--options", "runtime"] if runtime else []
+    if entitlements is not None:
+        expected = load_entitlements(entitlements, runtime=runtime)
+        options += ["--entitlements", entitlements]
+    elif runtime:
+        options.append("--preserve-metadata=entitlements")
     run("/usr/bin/codesign", "--force", "--sign", fingerprint, "--keychain", keychain,
         "--identifier", identifier, "--timestamp", *options, path)
     verify_publisher(path, identifier, team, runtime=runtime)
+    if entitlements is not None:
+        verify_entitlements(path, expected)
 
 
 def notary_credentials(entry):
@@ -189,16 +246,6 @@ def notary_credentials(entry):
     return value, key
 
 
-def notary_plist(data, source):
-    try:
-        value = plistlib.loads(data)
-    except (AttributeError, ExpatError, IndexError, ValueError):
-        raise ValueError(f"Invalid {source} plist") from None
-    if not isinstance(value, dict):
-        raise ValueError(f"Invalid {source} plist")
-    return value
-
-
 def plist_records(plist, key):
     records = plist.get(key)
     if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
@@ -207,7 +254,7 @@ def plist_records(plist, key):
 
 
 def attached_image_entities(image):
-    info = notary_plist(run("/usr/bin/hdiutil", "info", "-plist", timeout=30), "hdiutil info")
+    info = parse_plist(run("/usr/bin/hdiutil", "info", "-plist", timeout=30), "hdiutil info")
     canonical_image = image.resolve()
     matches = []
     for entry in plist_records(info, "images"):
@@ -256,7 +303,7 @@ def verify_notary_mount(image, name, mount, volume_device, whole_device):
     if (entities is None or whole_image_device(entities) != whole_device
             or mounted_notary_volume(entities) != (mount, volume_device)):
         raise ValueError("Credential volume does not match the attached image")
-    info = notary_plist(run("/usr/sbin/diskutil", "info", "-plist", mount, timeout=30), "diskutil info")
+    info = parse_plist(run("/usr/sbin/diskutil", "info", "-plist", mount, timeout=30), "diskutil info")
     if info.get("DeviceNode") != volume_device or info.get("MountPoint") != str(mount):
         raise ValueError("Credential volume does not match the mounted device")
     if info.get("GlobalPermissionsEnabled") is not True:
@@ -357,7 +404,7 @@ def notary_command(entry, *args):
         image.chmod(0o600)
         output = run("/usr/bin/hdiutil", "attach", "-owners", "on", "-nobrowse", "-noautoopen",
                      "-stdinpass", "-plist", image, data=password, sensitive=True, timeout=60)
-        entities = plist_records(notary_plist(output, "hdiutil attach"), "system-entities")
+        entities = plist_records(parse_plist(output, "hdiutil attach"), "system-entities")
         mount, volume_device = mounted_notary_volume(entities)
         if len(entities) != 2 or not any(
                 entry.get("content-hint") == "Apple_HFS" and entry.get("volume-kind") == "hfs"
@@ -462,3 +509,89 @@ def extract_updater(path, destination):
         else:
             # Python 3.9: the validation above allows only app directories/files.
             archive.extractall(destination)
+
+
+@dataclass
+class Target:
+    path: Path
+    identifier: str
+    entitlements: Optional[Path] = None
+
+
+def absolute_path(value):
+    # Tools run from ROOT, so resolve against the caller's directory here.
+    # Links stay unresolved so load_entitlements can reject them.
+    return Path(value).expanduser().absolute()
+
+
+class AddTarget(argparse.Action):
+    def __call__(self, _parser, namespace, values, _option=None):
+        path, identifier = values
+        namespace.targets = [*(namespace.targets or []), Target(absolute_path(path), identifier)]
+
+
+class SetEntitlements(argparse.Action):
+    def __call__(self, _parser, namespace, value, _option=None):
+        if not namespace.targets or namespace.targets[-1].entitlements is not None:
+            raise argparse.ArgumentError(self, "must follow the one --target it applies to")
+        namespace.targets[-1].entitlements = value
+
+
+def sign_targets(args):
+    # Reject every bad input before loading credentials or signing anything.
+    for target in args.targets:
+        if target.entitlements is not None:
+            load_entitlements(target.entitlements, runtime=args.runtime)
+    with signing_identity(args.certificate, args.signing_key_entry) as identity:
+        for target in args.targets:
+            sign(target.path, target.identifier, args.team_id, identity,
+                 runtime=args.runtime, entitlements=target.entitlements)
+
+
+def notarize_artifact(args):
+    # Reject these before the submission: its receipt is written afterwards.
+    if not args.path.is_file():
+        raise ValueError(f"Notarization requires a ZIP, DMG or PKG file: {args.path}")
+    if not args.log.parent.is_dir():
+        raise ValueError(f"Missing directory for the notarization log: {args.log.parent}")
+    notarize(args.path, args.notary_entry, args.log)
+
+
+def parse_arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(metavar="COMMAND", required=True)
+
+    signing = commands.add_parser("sign", help="sign and verify bundles or binaries, in the given order")
+    signing.add_argument("--certificate", type=absolute_path, required=True, help="public DER certificate")
+    signing.add_argument("--signing-key-entry", required=True, help="gopass entry of its private key")
+    signing.add_argument("--team-id", required=True)
+    signing.add_argument("--no-runtime", dest="runtime", action="store_false",
+                         help="omit the hardened runtime, for disk images")
+    signing.add_argument("--target", dest="targets", action=AddTarget, nargs=2, required=True,
+                         metavar=("PATH", "IDENTIFIER"), help="repeat for each bundle or binary")
+    signing.add_argument("--entitlements", action=SetEntitlements, type=absolute_path, default=argparse.SUPPRESS,
+                         metavar="PLIST", help="exact entitlements for the preceding --target; "
+                                               "otherwise its embedded entitlements are preserved")
+    signing.set_defaults(command=sign_targets)
+
+    notarization = commands.add_parser("notarize", help="submit an artifact and wait for Apple to accept it")
+    notarization.add_argument("--path", type=absolute_path, required=True, help="ZIP, DMG or PKG to submit")
+    notarization.add_argument("--notary-entry", required=True, help="gopass entry of the notarization API key")
+    notarization.add_argument("--log", type=absolute_path, required=True,
+                              help="diagnostics path; the receipt is written beside it as .submission.json")
+    notarization.set_defaults(command=notarize_artifact)
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse_arguments()
+    try:
+        with cleanup_on_signals():
+            require_local_mac()
+            args.command(args)
+    except (ValueError, OSError) as error:
+        sys.exit(str(error))
+
+
+if __name__ == "__main__":
+    main()

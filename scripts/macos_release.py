@@ -1,17 +1,15 @@
 """Finish unsigned CI candidates locally without sending Apple authority to CI."""
 import argparse
 import json
-import os
 from pathlib import Path
 import plistlib
 import re
 import shutil
-import signal
-import sys
 import tempfile
 
-from macos_signing import (APP, extract_updater, notarize, pack_updater, run,
-                           sign, signing_identity, validate_candidate_archive, verify_publisher)
+from macos_signing import (APP, cleanup_on_signals, extract_updater, notarize, pack_updater,
+                           require_local_mac, run, sign, signing_identity,
+                           validate_candidate_archive, verify_publisher)
 from release_support import (APP_ID, CLI_ID, INSTALLER_ID, PLATFORMS, REPOSITORY,
                              final_names, hashes, require_candidate_run, require_draft,
                              require_new_version, reviewed_commit, validate_hashes,
@@ -19,8 +17,7 @@ from release_support import (APP_ID, CLI_ID, INSTALLER_ID, PLATFORMS, REPOSITORY
 
 
 def release(args):
-    if sys.platform != "darwin" or os.environ.get("GITHUB_ACTIONS"):
-        raise ValueError("Apple publisher signing must run on the local Mac")
+    require_local_mac()
     commit = reviewed_commit()
     require_candidate_run(args.run_id, commit)
     require_new_version()
@@ -117,10 +114,6 @@ def release(args):
         print(f"Verified unpublished draft {tag}, including uploaded-byte and update-signature readback")
 
 
-def interrupted(signum, _frame):
-    raise InterruptedError(f"Interrupted by signal {signum}; cleaning up credentials")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
@@ -131,14 +124,11 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--draft", action="store_true")
     args = parser.parse_args()
-    handlers = {s: signal.signal(s, interrupted) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        release(args)
+        with cleanup_on_signals():
+            release(args)
     except (ValueError, OSError, KeyError) as error:
         parser.exit(1, str(error) + "\n")
-    finally:
-        for signum, handler in handlers.items():
-            signal.signal(signum, handler)
 
 
 if __name__ == "__main__":

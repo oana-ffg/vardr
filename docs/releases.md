@@ -22,6 +22,23 @@ Actions never receive an Apple private key, certificate bundle, Keychain passwor
 
 The local certificate is matched to its gopass private key in memory, then passed through an encrypted PKCS#12 into a temporary encrypted Keychain. Password-bearing Keychain commands use stdin. Notarytool rejects pipes, so its regular key file lives only in an owner-only temporary AES-256 disk image, excluded from indexing/backups. The file is removed before detaching the image; owned-volume detach gets a forced retry, and cleanup failures retain the original error. SIGTERM/SIGHUP trigger cleanup. SIGKILL/power loss cannot, so inspect and remove only the interrupted run's containers before retrying. Unlocked containers are accessible to processes running as the same user; use a trusted local Mac.
 
+## Sign another Mac app
+
+`scripts/macos_signing.py` offers the same signing and notarization steps for other apps from this publisher. Each `--entitlements` applies to the `--target` before it and replaces any embedded entitlements. The tool reads the signature back and fails unless it holds exactly the supplied dictionary. A target without `--entitlements` keeps the ones already embedded.
+
+```sh
+python3 -B scripts/macos_signing.py sign \
+  --certificate "$certificate" --signing-key-entry "$signing_entry" --team-id "$team" \
+  --target "Example Helper.app" com.example.helper --entitlements helper.entitlements \
+  --target "Example.app" com.example.app --entitlements app.entitlements
+ditto --norsrc --noextattr --noacl -c -k --keepParent Example.app example.zip
+python3 -B scripts/macos_signing.py notarize \
+  --path example.zip --notary-entry "$notary_entry" --log example-notary.json
+xcrun stapler staple Example.app
+```
+
+Sign nested code before the bundle that contains it. Use `--no-runtime` only for disk images; it cannot be combined with entitlements. Notarization writes a receipt next to the log as `.submission.json`, and writes the log itself only when Apple rejects the submission. Both commands refuse to run in GitHub Actions.
+
 ## macOS permission identity and migration
 
 macOS privacy grants may be tied to an executable's designated signing requirement. An ad-hoc requirement can contain a build-specific cdhash. The standalone updater checks both directions: the candidate must satisfy the installed requirement, and the installed executable must satisfy the candidate requirement. Desktop updates do the same for the outer app and bundled CLI after validating the authenticated archive without accepting links, special files or AppleDouble metadata. A changed identity stops replacement and records an error, preserving the installed binary/app. Normal unsigned development builds remain possible, but cannot pass publisher release checks.
