@@ -132,6 +132,47 @@ fn revisions_prevent_lost_updates() {
 }
 
 #[test]
+fn mismatched_job_id_cannot_overwrite_or_run_as_another_job() {
+    let (_temp, store) = store();
+    let mut bar = job(store.root.clone(), &["/bin/echo", "original-bar"]);
+    bar.id = "bar".into();
+    let saved_bar = store.save(bar).unwrap();
+
+    // Simulate hand-copying bar.json to foo.json and editing its command without changing `id`.
+    let mut copied = saved_bar.clone();
+    copied.target = Target::Command {
+        env: Default::default(),
+        argv: vec!["/bin/echo".into(), "hijacked-from-foo".into()],
+    };
+    write_json(&store.root.join("jobs/foo.json"), &copied).unwrap();
+
+    let err = store.job("foo").unwrap_err().to_string();
+    assert!(err.contains("job ID does not match filename"), "{err}");
+
+    assert!(
+        store
+            .update("foo", |j| {
+                j.enabled = false;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(runner::run(&store, "foo").is_err());
+
+    // `bar` must remain untouched and have no runs recorded under it.
+    let bar_after = store.job("bar").unwrap();
+    assert_eq!(bar_after.revision, saved_bar.revision);
+    assert!(bar_after.enabled);
+    assert_eq!(bar_after.target, saved_bar.target);
+    assert!(store.runs("bar").unwrap().is_empty());
+
+    // Removing `foo` cleans up only `foo.json` and leaves `bar.json` intact.
+    vardr::supervisor::remove(&store, "foo", None).unwrap();
+    assert!(!store.root.join("jobs/foo.json").exists());
+    assert!(store.root.join("jobs/bar.json").exists());
+}
+
+#[test]
 fn concurrent_field_edits_serialize_and_no_op_edits_keep_the_baseline() {
     let (_temp, store) = store();
     let saved = store.save(job(store.root.clone(), &["/bin/true"])).unwrap();

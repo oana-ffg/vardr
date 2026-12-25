@@ -438,10 +438,7 @@ pub(crate) fn stop_orphan(store: &Store, id: &str) -> Result<()> {
 /// Delete a job with its state and history. A continuous job is paused first, and
 /// removed once the scheduler has stopped its process.
 pub fn remove(store: &Store, id: &str, revision: Option<u64>) -> Result<()> {
-    let valid = store
-        .job(id)
-        .is_ok_and(|job| job.id == id && job.validate().is_ok());
-    if !valid {
+    if store.job(id).and_then(|job| job.validate()).is_err() {
         // Removal reports a missing or unreadable definition itself, finishes
         // an interrupted removal, and deletes definitions that no longer
         // validate (the scheduler already stops any supervisor for them).
