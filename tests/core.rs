@@ -537,3 +537,66 @@ fn skipped_dispatch_pruning_preserves_an_active_investigation() {
     assert_eq!(runs.len(), 2);
     assert!(runs.iter().any(|r| r.id == investigating.id));
 }
+
+#[test]
+fn late_occurrences_are_skipped_without_catch_up_and_coalesced_with_catch_up() {
+    let (_temp, store) = store();
+    let baseline = Utc::now() - chrono::Duration::seconds(3 * 3600 + 120);
+    let expected_due = baseline + chrono::Duration::seconds(3 * 3600);
+    for (id, catch_up) in [("no-catch-up", false), ("with-catch-up", true)] {
+        let mut j = job(store.root.clone(), &["/bin/echo", id]);
+        j.id = id.into();
+        j.schedule = Schedule::Interval { seconds: 3600 };
+        j.catch_up = catch_up;
+        let mut j = store.save(j).unwrap();
+        j.updated_at = Some(baseline);
+        write_json(&store.root.join(format!("jobs/{id}.json")), &j).unwrap();
+    }
+    assert!(!scheduler::serve(&store, true).unwrap());
+    assert!(store.runs("no-catch-up").unwrap().is_empty());
+    assert_eq!(
+        store.state("no-catch-up").unwrap().watermark,
+        Some(expected_due)
+    );
+    let caught_up = store.runs("with-catch-up").unwrap();
+    assert_eq!(caught_up.len(), 1);
+    assert_eq!(caught_up[0].status, "succeeded");
+    assert!(scheduler::overdue(&store, &[]).unwrap().overdue.is_empty());
+    // A second pass replays neither the skipped slot nor the coalesced backlog.
+    assert!(!scheduler::serve(&store, true).unwrap());
+    assert!(store.runs("no-catch-up").unwrap().is_empty());
+    assert_eq!(store.runs("with-catch-up").unwrap().len(), 1);
+}
+
+#[test]
+fn max_concurrency_caps_dispatch_and_runs_oldest_due_first() {
+    let (_temp, store) = store();
+    let now = Utc::now();
+    // Alphabetical order (a-newer before z-older) is opposite to due order.
+    for (id, age_seconds) in [("a-newer", 3700), ("z-older", 4000)] {
+        let mut j = job(store.root.clone(), &["/bin/echo", id]);
+        j.id = id.into();
+        j.schedule = Schedule::Interval { seconds: 3600 };
+        j.catch_up = true;
+        let mut j = store.save(j).unwrap();
+        j.updated_at = Some(now - chrono::Duration::seconds(age_seconds));
+        write_json(&store.root.join(format!("jobs/{id}.json")), &j).unwrap();
+    }
+    assert!(!scheduler::serve(&store, true).unwrap());
+    assert_eq!(store.runs("z-older").unwrap().len(), 1);
+    assert_eq!(store.runs("z-older").unwrap()[0].status, "succeeded");
+    assert!(store.runs("a-newer").unwrap().is_empty());
+    let overdue: Vec<_> = scheduler::overdue(&store, &[])
+        .unwrap()
+        .overdue
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(overdue, ["a-newer"]);
+
+    assert!(!scheduler::serve(&store, true).unwrap());
+    assert_eq!(store.runs("z-older").unwrap().len(), 1);
+    assert_eq!(store.runs("a-newer").unwrap().len(), 1);
+    assert_eq!(store.runs("a-newer").unwrap()[0].status, "succeeded");
+    assert!(scheduler::overdue(&store, &[]).unwrap().overdue.is_empty());
+}
