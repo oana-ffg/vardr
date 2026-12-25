@@ -167,7 +167,11 @@ impl Store {
         // `try_exists` leaves an unreadable file as an error. Treating it as missing
         // would hide a permissions problem behind "no job named".
         match path.try_exists() {
-            Ok(true) => read_json(&path),
+            Ok(true) => {
+                let job: Job = read_json(&path)?;
+                ensure!(job.id == id, "job ID does not match filename");
+                Ok(job)
+            }
             Ok(false) => bail!("{}", missing_job(id)),
             Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
         }

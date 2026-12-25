@@ -564,3 +564,29 @@ fn dashboard_refuses_runs_and_stale_deletes_and_once_skips_continuous_jobs() {
     assert_eq!((status, body), (200, json!({"removed":"watcher"})));
     assert!(!home.root.join("jobs/watcher.json").exists());
 }
+
+#[test]
+fn remove_deletes_an_enabled_continuous_job_whose_definition_no_longer_validates() {
+    let home = Home::new(1_048_576);
+    let mut saved = home.put(watcher("broken-watcher", &home.cwd));
+    let revision = saved["revision"].as_u64().unwrap();
+    // Valid JSON, enabled and continuous, but fails `Job::validate()`.
+    saved["purpose"] = json!("");
+    write_json(&home.root.join("jobs/broken-watcher.json"), &saved).unwrap();
+
+    // Dashboard/bridge revision checks still apply.
+    let stale = vardr::supervisor::remove(&home.store, "broken-watcher", Some(revision + 1))
+        .unwrap_err()
+        .to_string();
+    assert!(stale.contains("changed since"), "{stale}");
+    assert!(home.root.join("jobs/broken-watcher.json").exists());
+
+    assert_eq!(
+        home.ok(&["remove", "broken-watcher"]),
+        json!({"removed": "broken-watcher"})
+    );
+    assert!(!home.root.join("jobs/broken-watcher.json").exists());
+    // Recreating with the same ID continues its revision counter.
+    let recreated = home.put(watcher("broken-watcher", &home.cwd));
+    assert_eq!(recreated["revision"].as_u64().unwrap(), revision + 1);
+}
