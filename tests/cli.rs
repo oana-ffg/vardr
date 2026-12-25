@@ -188,11 +188,9 @@ fn t3_dispatch(lose_receipt: bool, gopass: bool) {
             "dispatched"
         }
     );
-    if lose_receipt {
-        assert!(result["investigation"].is_null());
-    } else {
+    assert!(result["investigation"].is_null());
+    if !lose_receipt {
         assert_eq!(result["remote"]["threadId"], "test-thread");
-        assert!(result["investigation"].is_null());
     }
     assert!(
         !sentinel.exists(),
@@ -883,7 +881,7 @@ fn cli_investigate_toggle_keeps_investigations_opt_in_and_non_recursive() {
     assert!(!investigated_run.status.success());
     let run: Value = serde_json::from_slice(&investigated_run.stdout).unwrap();
     assert_eq!(run["status"], "failed");
-    assert!(run["error"].as_str().unwrap().contains("4"));
+    assert!(run["error"].as_str().unwrap().contains("exit status: 4"));
     assert_eq!(run["investigation"]["status"], "failed");
     assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
     let inv_logs = invoke(&["logs", "inv-test", "--investigation"]);
