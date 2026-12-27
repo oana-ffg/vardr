@@ -1,3 +1,5 @@
+mod apply;
+
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -33,6 +35,8 @@ enum Commands {
     Put {
         file: PathBuf,
     },
+    /// Snapshot a command script and its explicitly listed dependencies for a local job.
+    Apply(apply::Options),
     /// Delete a job with its schedule state and run history. Refused while a run is in
     /// progress; a continuous job is paused and removed once its process stops.
     Remove {
@@ -269,6 +273,7 @@ fn entry(cli: Cli) -> Result<()> {
             };
             output(&store.save(job)?)?;
         }
+        Commands::Apply(options) => output(&apply::apply(&store, options)?)?,
         Commands::Remove { id } => {
             vardr::supervisor::remove(&store, &id, None)?;
             output(&json!({"removed":id}))?;

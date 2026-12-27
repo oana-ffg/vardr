@@ -151,6 +151,8 @@ vardr investigate hello --enabled true
 vardr investigate hello --enabled false
 ```
 
+Use [`vardr apply`](docs/jobs.md#deploying-a-script-with-apply) to run a private snapshot of a script and its selected dependencies. Further source edits go live only when applied.
+
 See [verification and current limits](docs/verification.md), [job definitions and agent targets](docs/jobs.md), [execution semantics](docs/execution.md), and [signed release operations](docs/releases.md).
 
 ## Updates

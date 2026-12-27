@@ -22,6 +22,23 @@ Optional fields: `project`, `machine`, `enabled` (default true), `catch_up` (def
 
 Arguments are passed directly, without shell interpolation. An explicit `/bin/sh -c` command is supported if a shell is part of the intended task. The environment is inherited from Vardr. Do not put credentials in argv or public job examples.
 
+## Deploying a script with apply
+
+By default a command runs the paths you give it. To keep unfinished edits out of scheduled and manual runs, apply a local command job once. For example, for a saved command `["/usr/bin/python3", "scripts/check.py"]` whose working directory is the project root, first preview the complete file list.
+
+```sh
+vardr apply check --script scripts/check.py --include scripts/helper.py --dry-run
+vardr apply check --script scripts/check.py --include scripts/helper.py
+```
+
+The script must match exactly one standalone command argument, including an executable at position zero. Use `--root /absolute/source` if the source tree differs from the job's working directory. File names are relative to that root. List each imported helper or static resource explicitly with `--include`. Vardr accepts up to 1,024 regular files totaling 64 MiB. It rejects symlinks inside the tree and paths that escape it. Never include secrets or live data.
+
+Vardr remembers the file list. After testing a change, preview with `vardr apply check --dry-run` and deploy with `vardr apply check --expect DIGEST` using the returned digest. Plain `vardr apply check` takes the current on-disk files, including uncommitted changes. To replace the dependency list, pass `--script` again with **all** desired includes. A preview checks file selection and contents, without running the script or checking imports. Use a stable source tree during preview. A matching digest pins the reviewed bytes.
+
+Each distinct version lives under `deployments/ID/DIGEST/` in Vardr's private home. The CLI publishes the complete tree before changing the script argument through the normal revision check. The scheduler needs no special support. Unchanged snapshots leave the job revision alone. A changed snapshot is a definition edit, which updates the scheduling baseline and restarts a continuous command. An already running one-shot can finish using the previous version. To roll back, use `vardr apply check --restore DIGEST` with the previous digest from the apply result. Snapshots are kept for rollback and in-flight runs, even after job removal or a revision conflict. They consume disk space until you remove unused versions after checking for references and active runs.
+
+The working directory, interpreter, environment, other arguments and investigator stay as configured. Only files read from the snapshot are isolated. Resolve helpers relative to the script and configure mutable data paths independently. A shell string, module lookup, checkout-relative read or external runtime can still use live files. Saving a job with `put` and the original source path switches back to live code.
+
 ## Continuous jobs
 
 A continuous job keeps one process running while it is enabled, for watchers and similar long-lived commands:
