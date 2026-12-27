@@ -139,6 +139,10 @@ fn scheduled_interpreter_uses_snapshot_after_sources_change() {
     job["cwd"] = json!("/");
     job["target"]["argv"] = json!(["/bin/sh", f.root.join("task"), "argument"]);
     f.put(&job);
+    // Make the first occurrence due without waiting for a real interval.
+    let mut due = f.job();
+    due["updated_at"] = json!(chrono::Utc::now() - chrono::Duration::seconds(15));
+    fs::write(f.home.join("jobs/sample.json"), due.to_string()).unwrap();
     f.ok(&[FIRST, &["--root", f.root.to_str().unwrap()]].concat());
     fs::write(f.root.join("task"), "exit 9").unwrap();
     fs::write(f.root.join("lib/message"), "draft").unwrap();
@@ -147,10 +151,7 @@ fn scheduled_interpreter_uses_snapshot_after_sources_change() {
         r#"{"updates":{"automatic":false}}"#,
     )
     .unwrap();
-    // Make the first occurrence due without waiting for a real interval.
-    let mut due = f.job();
-    due["updated_at"] = json!(chrono::Utc::now() - chrono::Duration::seconds(15));
-    fs::write(f.home.join("jobs/sample.json"), due.to_string()).unwrap();
+    assert_eq!(f.job()["updated_at"], due["updated_at"]);
     f.ok(&["serve", "--once"]);
     assert_eq!(f.ok(&["history", "sample"])[0]["status"], "succeeded");
     assert!(
@@ -187,4 +188,89 @@ fn unsafe_missing_or_ambiguous_inputs_do_not_change_the_job() {
     f.put(&job);
     f.invoke(FIRST, false);
     assert!(!f.home.join("deployments").exists());
+}
+
+#[test]
+fn an_apply_cannot_overwrite_a_concurrent_pause() {
+    let f = Fixture::new();
+    let store = vardr::store::Store::open(f.home.clone()).unwrap();
+    let before = store.job("sample").unwrap();
+    let paused = f.ok(&["pause", "sample"]);
+    assert!(
+        store
+            .switch_script("sample", before.revision, 0, &f.root.join("different"))
+            .is_err()
+    );
+    assert_eq!(f.job(), paused);
+}
+
+#[test]
+fn symlinked_working_directory_and_path_lookup_are_distinct() {
+    let f = Fixture::new();
+    let alias = f.root.with_file_name("link");
+    symlink(&f.root, &alias).unwrap();
+    let mut job = f.job();
+    job["cwd"] = json!(alias);
+    job["target"]["argv"] = json!(["task"]);
+    f.put(&job);
+    f.invoke(FIRST, false);
+    for args in [
+        json!(["./task"]),
+        json!([alias.join("task")]),
+        json!(["/bin/sh", "task"]),
+    ] {
+        let mut job = f.job();
+        job["target"]["argv"] = args;
+        f.put(&job);
+        assert!(
+            f.ok(&[FIRST, &["--dry-run"]].concat())["changed"]
+                .as_bool()
+                .unwrap()
+        );
+    }
+    f.ok(FIRST);
+    f.ok(&["run", "sample"]);
+    assert!(
+        f.ok(&["logs", "sample"])["text"]
+            .as_str()
+            .unwrap()
+            .contains("first")
+    );
+}
+
+#[test]
+fn rollback_checks_integrity_and_script_identity() {
+    let f = Fixture::new();
+    let initial = f.ok(FIRST);
+    let first = initial["digest"].as_str().unwrap();
+    let entry = PathBuf::from(f.job()["target"]["argv"][0].as_str().unwrap());
+    let preview = f.ok(&["apply", "sample", "--script", "task", "--dry-run"]);
+    assert_eq!(preview["source"]["include"], json!([]));
+    assert_eq!(f.job()["revision"], 2);
+    f.ok(&["apply", "sample", "--script", "task"]);
+    let active = f.job();
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&entry, "changed").unwrap();
+    f.invoke(&["apply", "sample", "--restore", first], false);
+    assert_eq!(active, f.job());
+
+    let mut different = active;
+    different["target"]["argv"] = json!(["/bin/sh", "private"]);
+    f.put(&different);
+    f.ok(&["apply", "sample", "--script", "private"]);
+    let error = f.invoke(
+        &[
+            "apply",
+            "sample",
+            "--restore",
+            preview["digest"].as_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("different script")
+    );
 }

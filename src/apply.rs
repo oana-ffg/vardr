@@ -171,7 +171,7 @@ pub fn apply(store: &Store, options: Options) -> Result<Report> {
     job.validate()?;
     ensure!(job.id == options.id, "job ID mismatch");
     let base = store.root.join("deployments").join(&job.id);
-    let Target::Command { argv, .. } = &mut job.target else {
+    let Target::Command { argv, .. } = &job.target else {
         bail!("apply requires a command job");
     };
     let mut matches = argv.iter().enumerate().filter_map(|(i, arg)| {
@@ -210,11 +210,18 @@ pub fn apply(store: &Store, options: Options) -> Result<Report> {
             .script
             .clone()
             .context("first apply needs --script")?;
-        let root = options.root.as_ref().unwrap_or(&job.cwd).canonicalize()?;
-        let mut found = argv
-            .iter()
-            .enumerate()
-            .filter(|(_, arg)| job.cwd.join(arg) == root.join(&script));
+        let source_root = options.root.as_ref().unwrap_or(&job.cwd);
+        let root = source_root.canonicalize()?;
+        let requested = source_root.join(&script);
+        let resolved = root.join(&script);
+        let cwd = job.cwd.canonicalize()?;
+        let mut found = argv.iter().enumerate().filter(|(index, arg)| {
+            // A bare program name uses PATH, even when a namesake exists in cwd.
+            if *index == 0 && !arg.contains('/') {
+                return false;
+            }
+            job.cwd.join(arg) == requested || cwd.join(arg) == resolved
+        });
         let index = found
             .next()
             .context("script must match a standalone command argument")?
@@ -265,14 +272,9 @@ pub fn apply(store: &Store, options: Options) -> Result<Report> {
     } else if !options.dry_run {
         publish(&base, &dest, &recipe, &files)?;
     }
-    if changed && !options.dry_run {
-        argv[index] = dest
-            .join("files")
-            .join(&recipe.script)
-            .to_str()
-            .context("non-UTF-8 script path")?
-            .to_owned();
-        job = store.save(job)?;
+    if !options.dry_run {
+        let path = dest.join("files").join(&recipe.script);
+        job = store.switch_script(&job.id, job.revision, index, &path)?;
     }
     Ok(Report {
         id: job.id,

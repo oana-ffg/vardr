@@ -99,6 +99,11 @@ pub fn resolve_home(explicit: Option<PathBuf>) -> Result<Home> {
     })
 }
 
+enum Baseline {
+    Reset,
+    Keep,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
@@ -272,7 +277,7 @@ impl Store {
     pub fn save(&self, job: Job) -> Result<Job> {
         job.validate()?;
         let _lock = self.transaction("registry")?;
-        self.save_locked(job)
+        self.save_locked(job, Baseline::Reset)
     }
     /// Apply a field edit (pause, resume, reschedule, investigate) to the current
     /// definition while holding the registry lock. Concurrent edits serialize
@@ -293,9 +298,32 @@ impl Store {
             return Ok(current);
         }
         job.validate()?;
-        self.save_locked(job)
+        self.save_locked(job, Baseline::Reset)
     }
-    fn save_locked(&self, mut job: Job) -> Result<Job> {
+    /// Deploying code must not postpone the next occurrence or discard overdue work.
+    /// Keep this separate from general edits so a changed schedule cannot inherit
+    /// the old schedule's cursor.
+    pub fn switch_script(&self, id: &str, revision: u64, index: usize, path: &Path) -> Result<Job> {
+        let _lock = self.transaction("registry")?;
+        let mut job = self.job(id)?;
+        job.validate()?;
+        ensure!(
+            job.id == id && job.revision == revision,
+            "job changed during apply"
+        );
+        let Target::Command { argv, .. } = &mut job.target else {
+            bail!("apply requires a command job");
+        };
+        let arg = argv.get_mut(index).context("missing script argument")?;
+        let script = path.to_str().context("non-UTF-8 script path")?;
+        ensure!(path.is_absolute(), "expected an absolute script path");
+        if arg == script {
+            return Ok(job);
+        }
+        *arg = script.to_owned();
+        self.save_locked(job, Baseline::Keep)
+    }
+    fn save_locked(&self, mut job: Job, baseline: Baseline) -> Result<Job> {
         let path = self.root.join("jobs").join(format!("{}.json", job.id));
         let previous: Option<Job> = if path.try_exists()? {
             Some(read_json(&path)?)
@@ -310,7 +338,9 @@ impl Store {
             Some(previous) => previous.revision,
             None => self.removed_revision(&job.id)?,
         } + 1;
-        job.updated_at = Some(Utc::now());
+        if matches!(baseline, Baseline::Reset) {
+            job.updated_at = Some(Utc::now());
+        }
         // The scheduler uses updated_at as a floor after a definition change. This avoids
         // a second state-file write, and prevents stale cursors from replaying old work.
         write_json(&path, &job)?;
