@@ -213,6 +213,11 @@ pub fn execute(
     execute_with_env(argv, cwd, input, &BTreeMap::new(), log, limit, timeout)
 }
 
+struct EnvSpec<'a> {
+    set: &'a BTreeMap<String, String>,
+    remove_prefixes: &'a [&'a str],
+}
+
 pub(crate) fn execute_with_env(
     argv: &[String],
     cwd: &Path,
@@ -230,7 +235,10 @@ pub(crate) fn execute_with_env(
         argv,
         cwd,
         input,
-        env,
+        EnvSpec {
+            set: env,
+            remove_prefixes: &[],
+        },
         &mut sink,
         &mut |_| Ok(()),
         Halt {
@@ -279,7 +287,10 @@ pub(crate) fn supervise(
         argv,
         cwd,
         None,
-        env,
+        EnvSpec {
+            set: env,
+            remove_prefixes: &[],
+        },
         &mut sink,
         spawned,
         Halt {
@@ -332,10 +343,12 @@ pub(crate) fn capture_result(
     capture_inner(argv, cwd, None, limit, timeout)
 }
 
-fn capture_inner(
+pub(crate) fn capture_clean_env(
     argv: &[String],
     cwd: &Path,
     input: Option<&str>,
+    remove_env_prefixes: &[&str],
+    env: &BTreeMap<String, String>,
     limit: u64,
     timeout: Duration,
 ) -> Result<CaptureResult> {
@@ -344,7 +357,10 @@ fn capture_inner(
         argv,
         cwd,
         input,
-        &BTreeMap::new(),
+        EnvSpec {
+            set: env,
+            remove_prefixes: remove_env_prefixes,
+        },
         &mut sink,
         &mut |_| Ok(()),
         Halt {
@@ -359,6 +375,16 @@ fn capture_inner(
         stdout: sink.captured,
         exit_code: sink.exit_code,
     })
+}
+
+fn capture_inner(
+    argv: &[String],
+    cwd: &Path,
+    input: Option<&str>,
+    limit: u64,
+    timeout: Duration,
+) -> Result<CaptureResult> {
+    capture_clean_env(argv, cwd, input, &[], &BTreeMap::new(), limit, timeout)
 }
 
 /// Sleep until a pipe has output, stdin can take more input, or `tick` passes.
@@ -402,14 +428,23 @@ fn execute_to(
     argv: &[String],
     cwd: &Path,
     input: Option<&str>,
-    env: &BTreeMap<String, String>,
+    env: EnvSpec<'_>,
     sink: &mut Log,
     spawned: &mut dyn FnMut(u32) -> Result<()>,
     halt: Halt,
 ) -> Result<Outcome> {
     let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .envs(env)
+    cmd.args(&argv[1..]);
+    if !env.remove_prefixes.is_empty() {
+        for (key, _) in std::env::vars_os() {
+            if let Some(name) = key.to_str()
+                && env.remove_prefixes.iter().any(|p| name.starts_with(p))
+            {
+                cmd.env_remove(&key);
+            }
+        }
+    }
+    cmd.envs(env.set)
         .current_dir(cwd)
         .stdin(if input.is_some() {
             Stdio::piped()

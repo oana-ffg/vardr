@@ -151,7 +151,7 @@ vardr investigate hello --enabled true
 vardr investigate hello --enabled false
 ```
 
-Use [`vardr apply` and `vardr rollback`](docs/jobs.md#deploying-committed-subtrees-with-apply) to run command jobs from immutable snapshots of committed Git subtrees with stale-commit detection and automatic rollback retention. Further development edits go live only when explicitly applied.
+Command jobs run directly from their configured working directory by default. When you want to keep unfinished checkout edits out of scheduled runs without duplicating full repositories or environments, optionally opt individual jobs into [`vardr apply` and `vardr rollback`](docs/jobs.md#deploying-committed-subtrees-with-apply) for immutable snapshots of committed Git subtrees with stale-commit detection and automatic rollback retention.
 
 See [verification and current limits](docs/verification.md), [job definitions and agent targets](docs/jobs.md), [execution semantics](docs/execution.md), and [signed release operations](docs/releases.md).
 

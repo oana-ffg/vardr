@@ -336,6 +336,23 @@ impl Store {
         self.save_locked(job, Baseline::Keep)
     }
     fn save_locked(&self, mut job: Job, baseline: Baseline) -> Result<Job> {
+        if let Some(dep) = &job.deployment {
+            let mut expected = self
+                .root
+                .join("releases")
+                .join(&job.id)
+                .join(&dep.active)
+                .join("files");
+            if let Some(subdir) = &dep.cwd_subdir {
+                expected = expected.join(subdir);
+            }
+            ensure!(
+                job.cwd == expected,
+                "job cwd ({}) does not match active deployment release ({}); clear `deployment` to switch back to direct mode",
+                job.cwd.display(),
+                expected.display()
+            );
+        }
         let path = self.root.join("jobs").join(format!("{}.json", job.id));
         let previous: Option<Job> = if path.try_exists()? {
             Some(read_json(&path)?)

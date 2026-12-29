@@ -291,8 +291,31 @@ pub struct Deployment {
     /// Previous release directory ID retained for `vardr rollback`, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<String>,
+    /// Original working directory before the job was first deployed, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_cwd: Option<PathBuf>,
     /// Timestamp when the active release was deployed or restored.
     pub deployed_at: DateTime<Utc>,
+}
+
+/// Read-only staleness report for one deployed job.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeploymentStatus {
+    pub id: String,
+    pub active: String,
+    pub repo: PathBuf,
+    pub r#ref: String,
+    pub commit: String,
+    pub paths_commit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_paths_commit: Option<String>,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commits_behind: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub fn validate_git_ref(value: &str) -> Result<()> {
@@ -375,6 +398,12 @@ impl Deployment {
             ensure!(
                 previous != &self.active,
                 "previous release must differ from active release"
+            );
+        }
+        if let Some(orig) = &self.original_cwd {
+            ensure!(
+                orig.is_absolute(),
+                "deployment original_cwd must be absolute"
             );
         }
         Ok(())
@@ -575,4 +604,6 @@ pub struct ServiceState {
 pub struct JobInventory {
     pub jobs: Vec<Job>,
     pub errors: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deployments: BTreeMap<String, DeploymentStatus>,
 }

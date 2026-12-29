@@ -238,8 +238,10 @@ fn entry(cli: Cli) -> Result<()> {
             )?;
         }
         Commands::List => {
-            let jobs = store.jobs()?;
+            let mut jobs = store.jobs()?;
+            let statuses = deploy::inspect_jobs(&jobs.jobs);
             if cli.json {
+                jobs.deployments = statuses;
                 output(&jobs)?;
             } else {
                 if jobs.jobs.is_empty() {
@@ -257,17 +259,17 @@ fn entry(cli: Cli) -> Result<()> {
                         job.purpose,
                         serde_json::to_string(&job.schedule)?
                     );
-                    if let Some(status) = deploy::inspect_job(&job) {
+                    if let Some(status) = statuses.get(&job.id) {
                         let short = &status.paths_commit[..7.min(status.paths_commit.len())];
-                        if let Some(err) = status.error {
+                        if let Some(err) = &status.error {
                             println!("  deployed {short} ({}) [check error: {err}]", status.r#ref);
                         } else if status.stale {
-                            let behind = match status.commits_behind {
-                                Some(1) => "1 commit behind".to_owned(),
-                                Some(n) => format!("{n} commits behind"),
-                                None => "behind".to_owned(),
+                            let detail = match status.commits_behind {
+                                Some(1) => "stale: 1 commit behind".to_owned(),
+                                Some(n) => format!("stale: {n} commits behind"),
+                                None => "stale: diverged".to_owned(),
                             };
-                            println!("  deployed {short} ({}) [stale: {behind}]", status.r#ref);
+                            println!("  deployed {short} ({}) [{detail}]", status.r#ref);
                         } else {
                             println!("  deployed {short} ({}) [up to date]", status.r#ref);
                         }
@@ -288,7 +290,15 @@ fn entry(cli: Cli) -> Result<()> {
             };
             output(&store.save(job)?)?;
         }
-        Commands::Apply(options) => output(&deploy::apply(&store, options)?)?,
+        Commands::Apply(options) => {
+            let report = deploy::apply(&store, options)?;
+            let failed = report.has_failures();
+            output(&report)?;
+            ensure!(
+                !failed,
+                "one or more jobs failed during apply; see results above"
+            );
+        }
         Commands::Rollback(options) => output(&deploy::rollback(&store, options)?)?,
         Commands::Remove { id } => {
             vardr::supervisor::remove(&store, &id, None)?;

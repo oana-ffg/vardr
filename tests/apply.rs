@@ -3,16 +3,19 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration as StdDuration, Instant},
 };
 use vardr::{
-    model::Job,
+    model::{Job, Settings},
     store::{Store, write_json},
     ui,
 };
 
 struct Fixture {
     _dir: tempfile::TempDir,
+    root: PathBuf,
     home: PathBuf,
     repo: PathBuf,
 }
@@ -23,30 +26,21 @@ impl Fixture {
         let root = dir.path().canonicalize().unwrap();
         let home = root.join("home");
         let repo = root.join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Vardr Test"]);
-        git(&repo, &["config", "user.email", "vardr-test@example.com"]);
-        git(&repo, &["config", "commit.gpgsign", "false"]);
+        init_repo(&repo);
         Self {
             _dir: dir,
+            root,
             home,
             repo,
         }
     }
 
     fn write(&self, rel: &str, content: &str) {
-        let path = self.repo.join(rel);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(&path, content).unwrap();
+        write_file(&self.repo, rel, content);
     }
 
     fn commit(&self, msg: &str) -> String {
-        git(&self.repo, &["add", "-A"]);
-        git(&self.repo, &["commit", "-m", msg]);
-        git(&self.repo, &["rev-parse", "HEAD"])
+        commit_all(&self.repo, msg)
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
@@ -71,12 +65,21 @@ impl Fixture {
     }
 
     fn put_job(&self, value: Value) -> Value {
-        let file = self.home.join("job-input.json");
+        let file = self.home.join(format!("job-{}.json", uuid::Uuid::new_v4()));
         fs::create_dir_all(&self.home).unwrap();
         fs::write(&file, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
         let saved = self.json(&["put", file.to_str().unwrap()]);
         fs::remove_file(&file).unwrap();
         saved
+    }
+
+    fn put_job_raw(&self, value: Value) -> std::process::Output {
+        let file = self.home.join(format!("job-{}.json", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&self.home).unwrap();
+        fs::write(&file, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        let out = self.run(&["put", file.to_str().unwrap()]);
+        let _ = fs::remove_file(&file);
+        out
     }
 
     fn release_entries(&self, id: &str) -> Vec<String> {
@@ -91,6 +94,28 @@ impl Fixture {
         names.sort();
         names
     }
+}
+
+fn init_repo(repo: &Path) {
+    fs::create_dir_all(repo).unwrap();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Vardr Test"]);
+    git(repo, &["config", "user.email", "vardr-test@example.com"]);
+    git(repo, &["config", "commit.gpgsign", "false"]);
+}
+
+fn write_file(repo: &Path, rel: &str, content: &str) {
+    let path = repo.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&path, content).unwrap();
+}
+
+fn commit_all(repo: &Path, msg: &str) -> String {
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-m", msg]);
+    git(repo, &["rev-parse", "HEAD"])
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -111,6 +136,92 @@ fn git(repo: &Path, args: &[&str]) -> String {
 
 fn python3() -> &'static str {
     "/usr/bin/python3"
+}
+
+#[test]
+fn legacy_direct_run_mode_stays_unchanged_and_independent_of_snapshot_mode() {
+    let f = Fixture::new();
+    f.write("scripts/direct.py", "print('direct-v1')\n");
+    f.write("scripts/snap.py", "print('snap-v1')\n");
+    f.commit("initial");
+
+    // Legacy direct-run job (no deployment field).
+    let direct = f.put_job(json!({
+        "id": "direct-job",
+        "name": "Direct mode job",
+        "purpose": "Continue running directly in configured cwd",
+        "cwd": f.repo,
+        "target": {
+            "type": "command",
+            "argv": [python3(), "scripts/direct.py"]
+        },
+        "schedule": {"type": "manual"}
+    }));
+    assert!(direct.get("deployment").is_none());
+
+    // Snapshot-mode job in the same Vardr home.
+    f.put_job(json!({
+        "id": "snap-job",
+        "name": "Snapshot mode job",
+        "purpose": "Opted into immutable committed snapshots",
+        "cwd": f.repo,
+        "target": {
+            "type": "command",
+            "argv": [python3(), "scripts/snap.py"]
+        },
+        "schedule": {"type": "manual"}
+    }));
+    f.json(&[
+        "apply",
+        "snap-job",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "scripts",
+    ]);
+
+    // Live edit in working tree affects direct-job immediately, never snap-job.
+    f.write("scripts/direct.py", "print('direct-live-edit')\n");
+    f.write("scripts/snap.py", "print('snap-live-edit')\n");
+
+    f.json(&["run", "direct-job"]);
+    assert_eq!(
+        f.json(&["--json", "logs", "direct-job"])["text"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "direct-live-edit"
+    );
+
+    f.json(&["run", "snap-job"]);
+    assert_eq!(
+        f.json(&["--json", "logs", "snap-job"])["text"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "snap-v1"
+    );
+
+    // Direct job preserves its config untouched without any `deployment` key or stale warning.
+    let shown = f.json(&["show", "direct-job"]);
+    assert!(shown.get("deployment").is_none());
+    assert_eq!(shown["cwd"], f.repo.to_str().unwrap());
+
+    let listed = f.json(&["--json", "list"]);
+    assert!(listed["deployments"].get("direct-job").is_none());
+    assert!(listed["deployments"].get("snap-job").is_some());
+
+    let store = Store::open(f.home.canonicalize().unwrap()).unwrap();
+    let snap = ui::snapshot(&store).unwrap();
+    let direct_entry = snap["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["job"]["id"] == "direct-job")
+        .unwrap();
+    assert!(direct_entry["deployment_status"].is_null());
 }
 
 #[test]
@@ -190,6 +301,7 @@ fn apply_archives_committed_subtrees_and_ignores_uncommitted_edits() {
     assert_eq!(applied["dry_run"], false);
     assert_eq!(applied["changed"], true);
     assert_eq!(applied["revision"], 2);
+    assert_eq!(applied["original_cwd"], f.repo.to_str().unwrap());
     let release_cwd = PathBuf::from(applied["cwd"].as_str().unwrap());
     assert!(release_cwd.starts_with(f.home.join("releases/demo")));
     assert!(!release_cwd.join("data/large.txt").exists());
@@ -216,7 +328,7 @@ fn apply_archives_committed_subtrees_and_ignores_uncommitted_edits() {
 }
 
 #[test]
-fn stale_indicator_is_path_scoped_and_never_auto_applies() {
+fn stale_indicator_is_path_scoped_handles_divergence_and_never_auto_applies() {
     let f = Fixture::new();
     f.write("scripts/app.py", "print('v1')\n");
     f.write("notes/daily.md", "day 1\n");
@@ -266,6 +378,11 @@ fn stale_indicator_is_path_scoped_and_never_auto_applies() {
     assert_eq!(status["deployments"][0]["latest_paths_commit"], c3);
     assert_eq!(status["stale_deployments"].as_array().unwrap().len(), 1);
 
+    // `vardr list --json` also exposes staleness (L4).
+    let list_json = f.json(&["--json", "list"]);
+    assert_eq!(list_json["deployments"]["scoped"]["stale"], true);
+    assert_eq!(list_json["deployments"]["scoped"]["commits_behind"], 2);
+
     // `vardr list` text output surfaces the stale indicator.
     let list_out = f.run(&["list"]);
     assert!(list_out.status.success());
@@ -291,10 +408,17 @@ fn stale_indicator_is_path_scoped_and_never_auto_applies() {
     assert_eq!(applied["changed"], true);
     let status = f.json(&["status"]);
     assert_eq!(status["deployments"][0]["stale"], false);
-    assert_eq!(status["stale_deployments"].as_array().unwrap().len(), 0);
-    f.json(&["run", "scoped"]);
-    let log3 = f.json(&["--json", "logs", "scoped"]);
-    assert_eq!(log3["text"].as_str().unwrap().trim(), "v3");
+
+    // Moving `main` backwards (L3) must report "diverged", NOT "0 commits behind".
+    git(&f.repo, &["reset", "--hard", "HEAD~1"]);
+    let div_status = f.json(&["status"]);
+    assert_eq!(div_status["deployments"][0]["stale"], true);
+    assert!(div_status["deployments"][0].get("commits_behind").is_none());
+    let div_list = String::from_utf8_lossy(&f.run(&["list"]).stdout).into_owned();
+    assert!(
+        div_list.contains("stale: diverged"),
+        "expected diverged notice, got:\n{div_list}"
+    );
 }
 
 #[test]
@@ -327,10 +451,15 @@ fn retention_prunes_to_active_plus_one_and_rollback_works_without_repo() {
     ]);
     let id1 = r1["release_id"].as_str().unwrap().to_owned();
 
+    // Plant a leftover .staging-* directory (L2) to confirm prune cleans it up safely.
+    let stale_stage = f.home.join("releases/ret/.staging-abandoned");
+    fs::create_dir_all(&stale_stage).unwrap();
+
     f.write("scripts/app.py", "print('v2')\n");
     f.commit("v2");
     let r2 = f.json(&["apply", "ret"]);
     let id2 = r2["release_id"].as_str().unwrap().to_owned();
+    assert!(!stale_stage.exists());
     assert_eq!(f.release_entries("ret").len(), 2);
 
     f.write("scripts/app.py", "print('v3')\n");
@@ -388,14 +517,15 @@ fn retention_prunes_to_active_plus_one_and_rollback_works_without_repo() {
 }
 
 #[test]
-fn cwd_subdir_supports_python_module_and_rejects_live_repo_references() {
+fn cwd_subdir_and_live_repo_checks_catch_standalone_embedded_and_mismatched_paths() {
     let f = Fixture::new();
     // 0-byte __init__.py tests empty regular file extraction.
     f.write("collectors/pkg/my_mod/__init__.py", "");
     f.write("collectors/pkg/my_mod/__main__.py", "print('module-v1')\n");
-    f.commit("add module");
+    f.write("scripts/a.py", "print('a')\n");
+    f.commit("add module and script");
 
-    // 1. Absolute argv pointing into deployed subtree must be refused.
+    // 1. Standalone absolute argv pointing into deployed subtree must be refused.
     f.put_job(json!({
         "id": "leaky",
         "name": "Leaky argv",
@@ -418,13 +548,93 @@ fn cwd_subdir_supports_python_module_and_rejects_live_repo_references() {
         "collectors/pkg",
     ]);
     assert!(!rejected.status.success());
-    let stderr = String::from_utf8_lossy(&rejected.stderr);
     assert!(
-        stderr.contains("points directly into the live source repo"),
-        "unexpected stderr: {stderr}"
+        String::from_utf8_lossy(&rejected.stderr).contains("points directly into the live source")
     );
 
-    // 2. PYTHONPATH pointing into the live repo must also be refused.
+    // 2. Embedded path in `sh -c "..."` and `--flag=/repo/...` must be refused (H4).
+    f.put_job(json!({
+        "id": "leaky-sh",
+        "name": "Leaky shell",
+        "purpose": "Reject embedded shell repo path",
+        "cwd": f.repo,
+        "target": {
+            "type": "command",
+            "argv": ["/bin/sh", "-c", format!("{} {}/scripts/a.py", python3(), f.repo.display())]
+        },
+        "schedule": {"type": "manual"}
+    }));
+    let rejected_sh = f.run(&[
+        "apply",
+        "leaky-sh",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "scripts",
+    ]);
+    assert!(!rejected_sh.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected_sh.stderr).contains("live source repo reference"),
+        "stderr: {}",
+        String::from_utf8_lossy(&rejected_sh.stderr)
+    );
+
+    f.put_job(json!({
+        "id": "leaky-flag",
+        "name": "Leaky flag",
+        "purpose": "Reject embedded --flag=/repo/... path",
+        "cwd": f.repo,
+        "target": {
+            "type": "command",
+            "argv": [python3(), "scripts/a.py", format!("--config={}/scripts/a.py", f.repo.display())]
+        },
+        "schedule": {"type": "manual"}
+    }));
+    let rejected_flag = f.run(&[
+        "apply",
+        "leaky-flag",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "scripts",
+    ]);
+    assert!(!rejected_flag.status.success());
+    assert!(String::from_utf8_lossy(&rejected_flag.stderr).contains("live source repo reference"));
+
+    // 3. Relative argv that exists in current cwd (/repo/scripts) but not release root is rejected (M4).
+    f.put_job(json!({
+        "id": "missing-subdir",
+        "name": "Missing subdir",
+        "purpose": "Catch forgotten --cwd-subdir on first apply",
+        "cwd": f.repo.join("scripts"),
+        "target": {
+            "type": "command",
+            "argv": [python3(), "a.py"]
+        },
+        "schedule": {"type": "manual"}
+    }));
+    let rejected_sub = f.run(&[
+        "apply",
+        "missing-subdir",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "scripts",
+    ]);
+    assert!(!rejected_sub.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected_sub.stderr).contains("pass --cwd-subdir"),
+        "stderr: {}",
+        String::from_utf8_lossy(&rejected_sub.stderr)
+    );
+
+    // 4. PYTHONPATH pointing into the live repo must also be refused.
     f.put_job(json!({
         "id": "leaky-env",
         "name": "Leaky env",
@@ -452,7 +662,7 @@ fn cwd_subdir_supports_python_module_and_rejects_live_repo_references() {
     assert!(!rejected_env.status.success());
     assert!(String::from_utf8_lossy(&rejected_env.stderr).contains("PYTHONPATH"));
 
-    // 3. Clean `-m` module execution with `--cwd-subdir` succeeds and stays isolated.
+    // 5. Clean `-m` module execution with `--cwd-subdir` succeeds and stays isolated.
     f.put_job(json!({
         "id": "modjob",
         "name": "Module job",
@@ -494,41 +704,239 @@ fn cwd_subdir_supports_python_module_and_rejects_live_repo_references() {
 }
 
 #[test]
-fn apply_preserves_schedule_baseline_supports_project_apply_and_defers_busy_prune() {
+fn git_fidelity_ignores_export_ignore_and_git_dir_and_rejects_submodules() {
     let f = Fixture::new();
-    // Include a >100-char path to exercise PAX extended header parsing in `parse_tar`.
-    let long_rel = format!(
-        "scripts/{}/deep_helper.py",
-        "very_long_segment_name_for_pax_header_testing".repeat(3)
-    );
-    f.write(&long_rel, "TAG = 'ok'\n");
-    f.write("scripts/tick.py", "print('tick-v1')\n");
-    f.commit("v1");
+    // Create a second repo to test inherited GIT_DIR/GIT_WORK_TREE injection (M2).
+    let decoy = f.root.join("decoy");
+    init_repo(&decoy);
+    write_file(&decoy, "scripts/app.py", "print('DECOY')\n");
+    commit_all(&decoy, "decoy");
 
-    for id in ["job-a", "job-b"] {
-        f.put_job(json!({
-            "id": id,
-            "name": id,
-            "purpose": "Project batch apply test",
-            "project": "shared",
-            "cwd": f.repo,
-            "target": {
-                "type": "command",
-                "argv": [python3(), "scripts/tick.py"]
-            },
-            "schedule": {"type": "interval", "seconds": 60}
-        }));
-        f.json(&[
+    // Add .gitattributes with export-ignore and export-subst (M1).
+    f.write(
+        ".gitattributes",
+        "scripts/ignored_helper.py export-ignore\nscripts/app.py export-subst\n",
+    );
+    f.write("scripts/ignored_helper.py", "TAG = 'kept'\n");
+    f.write(
+        "scripts/app.py",
+        "import ignored_helper\nprint(ignored_helper.TAG, '$Format:%H$')\n",
+    );
+    f.commit("with gitattributes");
+
+    f.put_job(json!({
+        "id": "fid",
+        "name": "Git fidelity test",
+        "purpose": "Verify export-ignore/export-subst/GIT_DIR immunity",
+        "cwd": f.repo,
+        "target": {
+            "type": "command",
+            "argv": [python3(), "scripts/app.py"]
+        },
+        "schedule": {"type": "manual"}
+    }));
+
+    // Run `vardr apply` with GIT_DIR and GIT_WORK_TREE pointing at `decoy`!
+    let out = Command::new(env!("CARGO_BIN_EXE_vardr"))
+        .arg("--home")
+        .arg(&f.home)
+        .env("GIT_DIR", decoy.join(".git"))
+        .env("GIT_WORK_TREE", &decoy)
+        .args([
             "apply",
-            id,
+            "fid",
             "--repo",
             f.repo.to_str().unwrap(),
             "--ref",
             "main",
             "--path",
             "scripts",
-        ]);
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "apply with GIT_DIR failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    f.json(&["run", "fid"]);
+    let log = f.json(&["--json", "logs", "fid"])["text"]
+        .as_str()
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(log, "kept $Format:%H$");
+
+    // Add a gitlink (mode 160000 submodule) under scripts/ -> must be rejected (M1).
+    let head_sha = git(&f.repo, &["rev-parse", "HEAD"]);
+    git(
+        &f.repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head_sha},scripts/submod"),
+        ],
+    );
+    git(&f.repo, &["commit", "-m", "add gitlink"]);
+    let sub_out = f.run(&["apply", "fid"]);
+    assert!(!sub_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&sub_out.stderr).contains("submodule"),
+        "stderr: {}",
+        String::from_utf8_lossy(&sub_out.stderr)
+    );
+}
+
+#[test]
+fn damaged_release_republishes_cwd_mismatch_rejected_and_rollback_preserves_moved_repo() {
+    let f = Fixture::new();
+    f.write("scripts/app.py", "print('v1')\n");
+    f.commit("v1");
+
+    f.put_job(json!({
+        "id": "guard",
+        "name": "Integrity and metadata guards",
+        "purpose": "Verify M3, M5, M6",
+        "cwd": f.repo,
+        "target": {
+            "type": "command",
+            "argv": [python3(), "scripts/app.py"]
+        },
+        "schedule": {"type": "manual"}
+    }));
+
+    let r1 = f.json(&[
+        "apply",
+        "guard",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "scripts",
+    ]);
+    let release_cwd = PathBuf::from(r1["cwd"].as_str().unwrap());
+
+    // M3: Damage the active release by deleting scripts/app.py.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            release_cwd.join("scripts"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
     }
+    fs::remove_file(release_cwd.join("scripts/app.py")).unwrap();
+
+    // Re-running `apply` must detect damage, republish, and make `run` succeed again.
+    let repaired = f.json(&["apply", "guard"]);
+    assert_eq!(repaired["changed"], true);
+    f.json(&["run", "guard"]);
+    assert_eq!(
+        f.json(&["--json", "logs", "guard"])["text"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "v1"
+    );
+
+    // M5: `put` with cwd disagreeing with `deployment` must be rejected.
+    let mut bad_job = f.json(&["show", "guard"]);
+    bad_job["cwd"] = json!(f.repo);
+    let bad_put = f.put_job_raw(bad_job.clone());
+    assert!(!bad_put.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_put.stderr).contains("does not match active deployment"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_put.stderr)
+    );
+
+    // M6: Move repo, apply v2 from new location, then rollback -> repo stays the new location!
+    f.write("scripts/app.py", "print('v2')\n");
+    f.commit("v2");
+    let moved_repo = f.root.join("repo-moved");
+    fs::rename(&f.repo, &moved_repo).unwrap();
+    f.json(&["apply", "guard", "--repo", moved_repo.to_str().unwrap()]);
+    f.json(&["rollback", "guard"]);
+    let after_rb = f.json(&["show", "guard"]);
+    assert_eq!(after_rb["deployment"]["repo"], moved_repo.to_str().unwrap());
+    // Re-applying after rollback uses the moved repo cleanly.
+    let reapplied = f.json(&["apply", "guard"]);
+    assert_eq!(reapplied["changed"], true);
+
+    // M5 (opt-out): Clearing `deployment` and restoring `cwd` returns cleanly to direct mode.
+    let mut direct_again = f.json(&["show", "guard"]);
+    direct_again.as_object_mut().unwrap().remove("deployment");
+    direct_again["cwd"] = json!(moved_repo);
+    let restored = f.put_job(direct_again);
+    assert!(restored.get("deployment").is_none());
+}
+
+#[test]
+fn project_apply_reports_partial_success_and_run_cleans_up_deferred_prune() {
+    let f = Fixture::new();
+    let other_repo = f.root.join("other-repo");
+    init_repo(&other_repo);
+    write_file(&other_repo, "scripts/b.py", "print('b-v1')\n");
+    commit_all(&other_repo, "b v1");
+
+    // Include a >100-char path as well.
+    let long_rel = format!(
+        "scripts/{}/deep_helper.py",
+        "very_long_segment_name_for_path_testing".repeat(3)
+    );
+    f.write(&long_rel, "TAG = 'ok'\n");
+    f.write("scripts/tick.py", "print('tick-v1')\n");
+    f.commit("v1");
+
+    f.put_job(json!({
+        "id": "job-a",
+        "name": "Job A",
+        "purpose": "Project batch apply test",
+        "project": "shared",
+        "cwd": f.repo,
+        "target": {
+            "type": "command",
+            "argv": [python3(), "scripts/tick.py"]
+        },
+        "schedule": {"type": "interval", "seconds": 60}
+    }));
+    f.json(&[
+        "apply",
+        "job-a",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "scripts",
+    ]);
+
+    f.put_job(json!({
+        "id": "job-b",
+        "name": "Job B",
+        "purpose": "Second project job",
+        "project": "shared",
+        "cwd": &other_repo,
+        "target": {
+            "type": "command",
+            "argv": [python3(), "scripts/b.py"]
+        },
+        "schedule": {"type": "manual"}
+    }));
+    f.json(&[
+        "apply",
+        "job-b",
+        "--repo",
+        other_repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "scripts",
+    ]);
 
     // Backdate job-a's updated_at so it is due now, then apply v2 and verify `serve --once` runs it.
     let store = Store::open(f.home.canonicalize().unwrap()).unwrap();
@@ -541,10 +949,20 @@ fn apply_preserves_schedule_baseline_supports_project_apply_and_defers_busy_prun
     f.write("scripts/tick.py", "print('tick-v2')\n");
     f.commit("v2");
 
-    // Project batch apply updates both job-a and job-b in one command.
-    let batch = f.json(&["apply", "--project", "shared"]);
-    assert_eq!(batch["project"], "shared");
-    assert_eq!(batch["results"].as_array().unwrap().len(), 2);
+    // Break job-b's source repo to test M7 partial success reporting in `--project`.
+    fs::remove_dir_all(&other_repo).unwrap();
+    let batch_out = f.run(&["apply", "--project", "shared"]);
+    assert!(
+        !batch_out.status.success(),
+        "project apply must exit non-zero when one job fails"
+    );
+    let batch: Value = serde_json::from_slice(&batch_out.stdout).unwrap();
+    let results = batch["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    let res_a = results.iter().find(|r| r["id"] == "job-a").unwrap();
+    let res_b = results.iter().find(|r| r["id"] == "job-b").unwrap();
+    assert_eq!(res_a["report"]["changed"], true);
+    assert!(res_b["error"].is_string());
 
     let after_a = store.job("job-a").unwrap();
     assert_eq!(
@@ -560,27 +978,34 @@ fn apply_preserves_schedule_baseline_supports_project_apply_and_defers_busy_prun
         "serve --once failed: {}",
         String::from_utf8_lossy(&serve.stderr)
     );
-    let log_a = f.json(&["--json", "logs", "job-a"]);
-    assert_eq!(log_a["text"].as_str().unwrap().trim(), "tick-v2");
+    assert_eq!(
+        f.json(&["--json", "logs", "job-a"])["text"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "tick-v2"
+    );
 
-    // While `run-job-b` lock is held, applying v3 defers pruning of v1.
+    // H3: While `run-job-a` lock is held, applying v3 defers pruning; then a normal `run`
+    // automatically cleans up v1 once the run finishes (without needing another `apply`).
     f.write("scripts/tick.py", "print('tick-v3')\n");
     f.commit("v3");
-    let run_lock = store.lock("run-job-b").unwrap();
-    let r3 = f.json(&["apply", "job-b"]);
+    let run_lock = store.lock("run-job-a").unwrap();
+    let r3 = f.json(&["apply", "job-a"]);
     assert_eq!(r3["prune_deferred"], true);
-    assert_eq!(f.release_entries("job-b").len(), 3);
+    assert_eq!(f.release_entries("job-a").len(), 3);
     drop(run_lock);
 
-    // Next apply (now idle) prunes the old v1 release cleanly.
-    let r3_idle = f.json(&["apply", "job-b"]);
-    assert_eq!(r3_idle["changed"], false);
-    assert_eq!(r3_idle["pruned"].as_array().unwrap().len(), 1);
-    assert_eq!(f.release_entries("job-b").len(), 2);
+    f.json(&["run", "job-a"]);
+    assert_eq!(
+        f.release_entries("job-a").len(),
+        2,
+        "finished run must prune deferred old release"
+    );
 }
 
 #[test]
-fn apply_rejects_symlinks_and_overlapping_paths() {
+fn apply_rejects_symlinks_overlapping_paths_and_missing_paths() {
     let f = Fixture::new();
     f.write("scripts/a.py", "print('a')\n");
     #[cfg(unix)]
@@ -590,7 +1015,7 @@ fn apply_rejects_symlinks_and_overlapping_paths() {
     f.put_job(json!({
         "id": "sym",
         "name": "Symlink test",
-        "purpose": "Reject symlinks in archive",
+        "purpose": "Reject symlinks, overlapping paths, and missing paths",
         "cwd": f.repo,
         "target": {
             "type": "command",
@@ -614,6 +1039,21 @@ fn apply_rejects_symlinks_and_overlapping_paths() {
     assert!(!overlap.status.success());
     assert!(String::from_utf8_lossy(&overlap.stderr).contains("overlapping"));
 
+    let missing = f.run(&[
+        "apply",
+        "sym",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "scripts/a.py",
+        "--path",
+        "does-not-exist",
+    ]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("matched no tracked files"));
+
     let sym = f.run(&[
         "apply",
         "sym",
@@ -629,25 +1069,25 @@ fn apply_rejects_symlinks_and_overlapping_paths() {
 }
 
 #[test]
-fn reserved_dispatch_runs_after_apply_but_skips_after_pause() {
+fn concurrent_applies_never_prune_active_release() {
     let f = Fixture::new();
     f.write("scripts/app.py", "print('v1')\n");
     f.commit("v1");
 
     f.put_job(json!({
-        "id": "race",
-        "name": "Dispatch race check",
-        "purpose": "Verify apply during dispatch does not drop a due run",
+        "id": "conc",
+        "name": "Concurrent apply test",
+        "purpose": "Verify H1 apply lock prevents stale prune",
         "cwd": f.repo,
         "target": {
             "type": "command",
             "argv": [python3(), "scripts/app.py"]
         },
-        "schedule": {"type": "interval", "seconds": 60}
+        "schedule": {"type": "manual"}
     }));
     f.json(&[
         "apply",
-        "race",
+        "conc",
         "--repo",
         f.repo.to_str().unwrap(),
         "--ref",
@@ -656,47 +1096,66 @@ fn reserved_dispatch_runs_after_apply_but_skips_after_pause() {
         "scripts",
     ]);
 
-    let store = Store::open(f.home.canonicalize().unwrap()).unwrap();
-    let before = store.job("race").unwrap();
-    assert!(before.updated_at.is_some());
-
-    // Simulate an apply occurring right between scheduler reservation and worker start.
     f.write("scripts/app.py", "print('v2')\n");
     f.commit("v2");
-    let after = f.json(&["apply", "race"]);
-    assert_eq!(after["revision"], before.revision + 1);
-    let current = store.job("race").unwrap();
-    assert_eq!(current.updated_at, before.updated_at);
 
-    // Scheduled execution using `serve --once` with an already-past baseline executes v2;
-    // direct `run_scheduled` (without updated_at) still enforces strict revision match.
-    let skipped = vardr::runner::run_scheduled(&store, "race", before.revision)
-        .unwrap()
-        .unwrap();
-    assert_eq!(skipped.status, "skipped");
+    // Launch two concurrent applies against the same job (H1).
+    let bin = env!("CARGO_BIN_EXE_vardr");
+    let home = f.home.clone();
+    let h1 = thread::spawn(move || {
+        Command::new(bin)
+            .arg("--home")
+            .arg(&home)
+            .args(["apply", "conc"])
+            .output()
+            .unwrap()
+    });
+    let home2 = f.home.clone();
+    let h2 = thread::spawn(move || {
+        Command::new(bin)
+            .arg("--home")
+            .arg(&home2)
+            .args(["apply", "conc"])
+            .output()
+            .unwrap()
+    });
+    let o1 = h1.join().unwrap();
+    let o2 = h2.join().unwrap();
+    assert!(
+        o1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    assert!(
+        o2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
 
-    // Pause changes updated_at and prevents any subsequent scheduled run.
-    f.json(&["pause", "race"]);
-    let paused = store.job("race").unwrap();
-    assert_ne!(paused.updated_at, before.updated_at);
+    // Active release must still exist and run cleanly.
+    f.json(&["run", "conc"]);
+    assert_eq!(
+        f.json(&["--json", "logs", "conc"])["text"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "v2"
+    );
+    assert_eq!(f.release_entries("conc").len(), 2);
 }
 
 #[test]
-fn continuous_job_restarts_on_apply_and_rollback() {
-    use std::{
-        process::Stdio,
-        thread,
-        time::{Duration as StdDuration, Instant},
-    };
-
+fn continuous_job_restarts_and_prunes_old_releases_on_apply_and_rollback() {
     let f = Fixture::new();
-    f.write(
-        "scripts/daemon.py",
-        "import signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\nprint('daemon-v1', flush=True)\nwhile True:\n    time.sleep(0.1)\n",
-    );
+    let make_daemon = |tag: &str| {
+        format!(
+            "import signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\nprint('{tag}', flush=True)\nwhile True:\n    time.sleep(0.1)\n"
+        )
+    };
+    f.write("scripts/daemon.py", &make_daemon("daemon-v1"));
     f.commit("daemon v1");
 
-    let mut settings = vardr::model::Settings::default();
+    let mut settings = Settings::default();
     settings.updates.automatic = false;
     fs::create_dir_all(&f.home).unwrap();
     write_json(&f.home.join("config.json"), &settings).unwrap();
@@ -704,7 +1163,7 @@ fn continuous_job_restarts_on_apply_and_rollback() {
     f.put_job(json!({
         "id": "svc",
         "name": "Continuous daemon",
-        "purpose": "Verify apply and rollback restart supervised processes",
+        "purpose": "Verify apply, rollback, and H3 automatic release pruning for continuous jobs",
         "cwd": f.repo,
         "target": {
             "type": "command",
@@ -750,21 +1209,35 @@ fn continuous_job_restarts_on_apply_and_rollback() {
 
     wait_for_log("daemon-v1");
 
-    // Apply v2 while scheduler is supervising v1 -> supervisor restarts with v2.
-    f.write(
-        "scripts/daemon.py",
-        "import signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\nprint('daemon-v2', flush=True)\nwhile True:\n    time.sleep(0.1)\n",
-    );
+    // Apply v2 and v3 while supervised -> supervisor must restart AND prune v1 (H3)!
+    f.write("scripts/daemon.py", &make_daemon("daemon-v2"));
     f.commit("daemon v2");
-    let applied = f.json(&["apply", "svc"]);
-    assert_eq!(applied["changed"], true);
-    assert_eq!(applied["prune_deferred"], true);
-
+    let a2 = f.json(&["apply", "svc"]);
+    assert_eq!(a2["changed"], true);
+    assert_eq!(a2["prune_deferred"], true);
     wait_for_log("daemon-v2");
 
-    // Rollback switches back to v1 -> supervisor restarts with v1.
+    f.write("scripts/daemon.py", &make_daemon("daemon-v3"));
+    f.commit("daemon v3");
+    let a3 = f.json(&["apply", "svc"]);
+    assert_eq!(a3["changed"], true);
+    wait_for_log("daemon-v3");
+
+    // Wait briefly for the post-exit prune to finish deleting v1.
+    let deadline = Instant::now() + StdDuration::from_secs(5);
+    while f.release_entries("svc").len() > 2 && Instant::now() < deadline {
+        thread::sleep(StdDuration::from_millis(100));
+    }
+    assert_eq!(
+        f.release_entries("svc").len(),
+        2,
+        "continuous job must retain only active + 1 rollback release, found: {:?}",
+        f.release_entries("svc")
+    );
+
+    // Rollback switches back to v2 -> supervisor restarts with v2.
     f.json(&["rollback", "svc"]);
-    wait_for_log("daemon-v1");
+    wait_for_log("daemon-v2");
 
     unsafe {
         libc::kill(scheduler.id() as i32, libc::SIGTERM);

@@ -174,6 +174,7 @@ pub(crate) fn run_job(store: &Store, job: Job, _lock: crate::store::Lock) -> Res
         store.record(&record)?;
     }
     store.prune(id, settings.retained_runs)?;
+    crate::deploy::prune_while_run_locked(store, id)?;
     Ok(record)
 }
 
@@ -400,6 +401,101 @@ const ROTATED_NOTICE: &str = "[Vardr: this log rotated at the output limit; anyt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Deployment, Schedule, Target};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn run_scheduled_at_allows_deploy_only_revision_bump_but_skips_schedule_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store = Store::open(root.join("home")).unwrap();
+        let r1 = store
+            .root
+            .join("releases/demo/aaaaaaaaaaaa-bbbbbbbbbbbb/files");
+        let r2 = store
+            .root
+            .join("releases/demo/cccccccccccc-dddddddddddd/files");
+        std::fs::create_dir_all(&r1).unwrap();
+        std::fs::create_dir_all(&r2).unwrap();
+        std::fs::write(r1.join("run.py"), "print('v1')\n").unwrap();
+        std::fs::write(r2.join("run.py"), "print('v2')\n").unwrap();
+
+        let dep1 = Deployment {
+            repo: root.join("repo"),
+            r#ref: "main".into(),
+            paths: vec!["run.py".into()],
+            cwd_subdir: None,
+            active: "aaaaaaaaaaaa-bbbbbbbbbbbb".into(),
+            commit: "a".repeat(40),
+            paths_commit: "a".repeat(40),
+            digest: "b".repeat(64),
+            previous: None,
+            original_cwd: Some(root.join("repo")),
+            deployed_at: Utc::now(),
+        };
+        let saved = store
+            .save(Job {
+                id: "demo".into(),
+                name: "Demo".into(),
+                purpose: "Test run_scheduled_at".into(),
+                project: String::new(),
+                machine: String::new(),
+                cwd: r1,
+                target: Target::Command {
+                    argv: vec!["/usr/bin/python3".into(), "run.py".into()],
+                    env: BTreeMap::new(),
+                },
+                prompt: String::new(),
+                schedule: Schedule::Interval { seconds: 60 },
+                enabled: true,
+                catch_up: false,
+                timeout_seconds: 10,
+                investigation: None,
+                deployment: Some(dep1),
+                revision: 0,
+                updated_at: None,
+            })
+            .unwrap();
+
+        // Simulate a `vardr apply` between reservation and worker start (`Baseline::Keep`).
+        let dep2 = Deployment {
+            repo: root.join("repo"),
+            r#ref: "main".into(),
+            paths: vec!["run.py".into()],
+            cwd_subdir: None,
+            active: "cccccccccccc-dddddddddddd".into(),
+            commit: "c".repeat(40),
+            paths_commit: "c".repeat(40),
+            digest: "d".repeat(64),
+            previous: Some("aaaaaaaaaaaa-bbbbbbbbbbbb".into()),
+            original_cwd: Some(root.join("repo")),
+            deployed_at: Utc::now(),
+        };
+        let deployed = store
+            .switch_deployment("demo", saved.revision, r2, dep2)
+            .unwrap();
+        assert_eq!(deployed.updated_at, saved.updated_at);
+        assert_eq!(deployed.revision, saved.revision + 1);
+
+        // Reserved dispatch with pre-apply revision + preserved updated_at MUST run v2, not skip.
+        let ran = run_scheduled_at(&store, "demo", saved.revision, saved.updated_at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ran.status, "succeeded");
+        assert_eq!(logs(&store, "demo", false).unwrap().trim(), "v2");
+
+        // A real edit (`Baseline::Reset`) changes updated_at and MUST cause stale dispatch to skip.
+        store
+            .update("demo", |job| {
+                job.schedule = Schedule::Interval { seconds: 120 };
+                Ok(())
+            })
+            .unwrap();
+        let skipped = run_scheduled_at(&store, "demo", deployed.revision, deployed.updated_at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(skipped.status, "skipped");
+    }
     use std::path::Path;
 
     #[test]
