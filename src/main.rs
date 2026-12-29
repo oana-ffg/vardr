@@ -1,11 +1,9 @@
-mod apply;
-
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::{fs, io::Read, path::PathBuf};
 use vardr::{
-    hosts,
+    deploy, hosts,
     model::{Job, Schedule},
     process, runner, scheduler, service,
     store::{Home, Store, read_json, resolve_home, write_json},
@@ -35,8 +33,10 @@ enum Commands {
     Put {
         file: PathBuf,
     },
-    /// Snapshot a command script and its explicitly listed dependencies for a local job.
-    Apply(apply::Options),
+    /// Archive committed Git subtrees into an immutable release and switch the job's cwd to it.
+    Apply(deploy::ApplyOptions),
+    /// Roll a deployed job back to its retained previous release without touching the source repo.
+    Rollback(deploy::RollbackOptions),
     /// Delete a job with its schedule state and run history. Refused while a run is in
     /// progress; a continuous job is paused and removed once its process stops.
     Remove {
@@ -257,6 +257,21 @@ fn entry(cli: Cli) -> Result<()> {
                         job.purpose,
                         serde_json::to_string(&job.schedule)?
                     );
+                    if let Some(status) = deploy::inspect_job(&job) {
+                        let short = &status.paths_commit[..7.min(status.paths_commit.len())];
+                        if let Some(err) = status.error {
+                            println!("  deployed {short} ({}) [check error: {err}]", status.r#ref);
+                        } else if status.stale {
+                            let behind = match status.commits_behind {
+                                Some(1) => "1 commit behind".to_owned(),
+                                Some(n) => format!("{n} commits behind"),
+                                None => "behind".to_owned(),
+                            };
+                            println!("  deployed {short} ({}) [stale: {behind}]", status.r#ref);
+                        } else {
+                            println!("  deployed {short} ({}) [up to date]", status.r#ref);
+                        }
+                    }
                 }
             }
         }
@@ -273,7 +288,8 @@ fn entry(cli: Cli) -> Result<()> {
             };
             output(&store.save(job)?)?;
         }
-        Commands::Apply(options) => output(&apply::apply(&store, options)?)?,
+        Commands::Apply(options) => output(&deploy::apply(&store, options)?)?,
+        Commands::Rollback(options) => output(&deploy::rollback(&store, options)?)?,
         Commands::Remove { id } => {
             vardr::supervisor::remove(&store, &id, None)?;
             output(&json!({"removed":id}))?;
@@ -418,8 +434,14 @@ fn entry(cli: Cli) -> Result<()> {
             } else {
                 None
             };
+            let deployments = deploy::inspect_all(&store)?;
+            let stale_deployments: Vec<_> = deployments
+                .iter()
+                .filter(|d| d.stale || d.error.is_some())
+                .cloned()
+                .collect();
             output(
-                &json!({"home":store.root,"service_running":running,"service":state,"service_warning":report.warning,"overdue":check.overdue,"unchecked":check.unchecked,"updates":updates,"settings":store.settings()?}),
+                &json!({"home":store.root,"service_running":running,"service":state,"service_warning":report.warning,"overdue":check.overdue,"unchecked":check.unchecked,"deployments":deployments,"stale_deployments":stale_deployments,"updates":updates,"settings":store.settings()?}),
             )?;
         }
         Commands::Discover { host } => {

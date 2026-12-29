@@ -210,8 +210,12 @@ impl Store {
         let _state = self.transaction(&format!("state-{id}"))?;
         let state = self.root.join("state").join(format!("{id}.json"));
         let runs = self.root.join("runs").join(id);
+        let releases = self.root.join("releases").join(id);
         ensure!(
-            path.try_exists()? || state.try_exists()? || runs.try_exists()?,
+            path.try_exists()?
+                || state.try_exists()?
+                || runs.try_exists()?
+                || releases.try_exists()?,
             "{}",
             missing_job(id)
         );
@@ -272,6 +276,7 @@ impl Store {
             fs::remove_dir_all(&runs)?;
             sync_parent(&runs)?;
         }
+        remove_readonly_tree(&releases)?;
         Ok(())
     }
     pub fn save(&self, job: Job) -> Result<Job> {
@@ -300,10 +305,16 @@ impl Store {
         job.validate()?;
         self.save_locked(job, Baseline::Reset)
     }
-    /// Deploying code must not postpone the next occurrence or discard overdue work.
-    /// Keep this separate from general edits so a changed schedule cannot inherit
-    /// the old schedule's cursor.
-    pub fn switch_script(&self, id: &str, revision: u64, index: usize, path: &Path) -> Result<Job> {
+    /// Deploying or rolling back code must not postpone the next occurrence or
+    /// discard overdue work. Keep this separate from general edits so a changed
+    /// schedule cannot inherit the old schedule's cursor.
+    pub fn switch_deployment(
+        &self,
+        id: &str,
+        revision: u64,
+        cwd: PathBuf,
+        deployment: Deployment,
+    ) -> Result<Job> {
         let _lock = self.transaction("registry")?;
         let mut job = self.job(id)?;
         job.validate()?;
@@ -311,16 +322,17 @@ impl Store {
             job.id == id && job.revision == revision,
             "job changed during apply"
         );
-        let Target::Command { argv, .. } = &mut job.target else {
-            bail!("apply requires a command job");
-        };
-        let arg = argv.get_mut(index).context("missing script argument")?;
-        let script = path.to_str().context("non-UTF-8 script path")?;
-        ensure!(path.is_absolute(), "expected an absolute script path");
-        if arg == script {
+        ensure!(
+            matches!(job.target, Target::Command { .. }),
+            "deployments require a command job"
+        );
+        ensure!(cwd.is_absolute(), "expected an absolute release directory");
+        deployment.validate()?;
+        if job.cwd == cwd && job.deployment.as_ref() == Some(&deployment) {
             return Ok(job);
         }
-        *arg = script.to_owned();
+        job.cwd = cwd;
+        job.deployment = Some(deployment);
         self.save_locked(job, Baseline::Keep)
     }
     fn save_locked(&self, mut job: Job, baseline: Baseline) -> Result<Job> {
@@ -522,6 +534,53 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write_json_atomically(path, value, true)
+}
+
+/// Remove a directory tree that may contain read-only (`0500`/`0400`) release files,
+/// refusing to traverse symlinks.
+pub fn remove_readonly_tree(path: &Path) -> Result<()> {
+    reject_symlinks(path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "refusing to follow symlink {}",
+        path.display()
+    );
+    if meta.is_dir() {
+        remove_dir_recursive(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    sync_parent(path)?;
+    Ok(())
+}
+
+fn remove_dir_recursive(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    for entry in fs::read_dir(dir)? {
+        let child = entry?.path();
+        let meta = fs::symlink_metadata(&child)?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "refusing to follow symlink {}",
+            child.display()
+        );
+        if meta.is_dir() {
+            remove_dir_recursive(&child)?;
+        } else {
+            fs::remove_file(&child)?;
+        }
+    }
+    fs::remove_dir(dir)?;
+    Ok(())
 }
 fn write_json_atomically(path: &Path, value: &impl Serialize, durable: bool) -> Result<()> {
     reject_symlinks(path)?;

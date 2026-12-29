@@ -22,22 +22,35 @@ Optional fields: `project`, `machine`, `enabled` (default true), `catch_up` (def
 
 Arguments are passed directly, without shell interpolation. An explicit `/bin/sh -c` command is supported if a shell is part of the intended task. The environment is inherited from Vardr. Do not put credentials in argv or public job examples.
 
-## Deploying a script with apply
+## Deploying committed subtrees with apply
 
-By default a command runs the paths you give it. To keep unfinished edits out of scheduled and manual runs, apply a local command job once. For example, for a saved command `["/usr/bin/python3", "scripts/check.py"]` whose working directory is the project root, first preview the complete file list.
+By default a command runs directly out of the working directory you configure. To keep unfinished or uncommitted checkout edits out of scheduled and continuous runs without duplicating full repositories or virtual environments, deploy committed Git subtrees with `vardr apply`.
+
+For example, for a saved command `["/usr/bin/python3", "scripts/check.py"]` (or `["/usr/bin/python3", "-m", "my_pkg"]` with `--cwd-subdir`):
 
 ```sh
-vardr apply check --script scripts/check.py --include scripts/helper.py --dry-run
-vardr apply check --script scripts/check.py --include scripts/helper.py
+vardr apply check --repo /abs/path/to/repo --ref main --path scripts --dry-run
+vardr apply check --repo /abs/path/to/repo --ref main --path scripts
 ```
 
-The script must match exactly one standalone command argument, including an executable at position zero when given as a path such as `./task`. A bare program name uses PATH and cannot be selected as the executable. Use `--root /absolute/source` if the source tree differs from the job's working directory. File names are relative to that root. List each imported helper or static resource explicitly with `--include`. Vardr accepts up to 1,024 regular files totaling 64 MiB. It rejects symlinks inside the tree and paths that escape it. Never include secrets or live data.
+`vardr apply` reads strictly from Git's object database (`git archive --format=tar <commit> -- <paths...>`) using `--no-optional-locks` and `--literal-pathspecs`. Uncommitted working-tree edits, untracked files, and bytecode caches are never included. Symlinks, special files, overlapping paths, and traversal paths are rejected. Releases accept up to 4,096 regular files totaling 64 MiB.
 
-Vardr remembers the file list. After testing a change, preview with `vardr apply check --dry-run` and deploy with `vardr apply check --expect DIGEST` using the returned digest. Plain `vardr apply check` takes the current on-disk files, including uncommitted changes. To replace the dependency list, pass `--script` again with **all** desired includes. A preview checks file selection and contents, without running the script or checking imports. Use a stable source tree during preview. A matching digest pins the reviewed bytes.
+Each release is staged atomically and locked read-only under `releases/ID/<release-id>/files/` in Vardr's private home, then activated by setting the job's `cwd` to that release (or `files/<cwd-subdir>` when `--cwd-subdir` is set) via a revision-checked save. To prevent silent bypasses, `vardr apply` refuses to deploy if `argv` (or `PYTHONPATH` / `NODE_PATH`) still points directly at deployed files inside the live source checkout; use release-relative paths in `argv` and pass any mutable data directories separately via flags or environment variables.
 
-Each distinct version lives under `deployments/ID/DIGEST/` in Vardr's private home. The CLI publishes the complete tree before changing the script argument through the normal revision check. The scheduler needs no special support. Unchanged snapshots leave the job revision alone. A changed snapshot increments the revision and restarts a continuous command. It keeps the scheduling baseline so pending occurrences stay due. An already running one-shot can finish using the previous version. To roll back, use `vardr apply check --restore DIGEST` with the previous digest from the apply result. Snapshots are kept for rollback and in-flight runs, even after job removal or a revision conflict. They consume disk space until you remove unused versions after checking for references and active runs.
+After the first apply, Vardr remembers `repo`, `ref`, `paths`, and `cwd_subdir` on the job definition:
 
-The working directory, interpreter, environment, other arguments and investigator stay as configured. Only files read from the snapshot are isolated. Resolve helpers relative to the script and configure mutable data paths independently. A shell string, module lookup, checkout-relative read or external runtime can still use live files. Saving a job with `put` and the original source path switches back to live code.
+- `vardr apply check --dry-run` previews the commit, file list, byte total, and SHA-256 digest without writing to disk.
+- `vardr apply check --expect DIGEST` pins the reviewed digest before activating.
+- `vardr apply --project NAME` re-applies every already-deployed job in that project.
+- `vardr rollback check` switches immediately back to the retained previous release without touching the source Git repository.
+
+### Retention and stale-commit checks
+
+Vardr keeps the active release plus one previous release for rollback (`active + 1`) and automatically prunes older releases when the job is idle. If a run is in flight during `apply`, pruning is deferred so running processes are never disrupted. Removing a job (`vardr remove`) deletes its retained releases.
+
+Switching releases preserves the scheduling baseline so pending occurrences stay due and reserved dispatches are not dropped. Continuous jobs restart cleanly because their working directory changes.
+
+`vardr status`, `vardr list`, and the dashboard perform read-only path-scoped checks (`git rev-list -n 1 <ref> -- <paths...>`) to flag when committed changes in the deployed subtrees have not been applied yet. Unrelated commits elsewhere in the repository do not trigger false staleness, and Vardr never auto-applies commits.
 
 ## Continuous jobs
 

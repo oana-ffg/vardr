@@ -180,7 +180,8 @@ pub fn snapshot(store: &Store) -> Result<Value> {
                 None
             }
         };
-        jobs.push(json!({"job":job,"latest":latest}));
+        let deployment_status = crate::deploy::inspect_job(&job);
+        jobs.push(json!({"job":job,"latest":latest,"deployment_status":deployment_status}));
     }
     let report = crate::heartbeat::read(store)?;
     let service = report.current();

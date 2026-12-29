@@ -1,8 +1,11 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, Days, LocalResult, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path, PathBuf},
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -255,10 +258,127 @@ pub struct Job {
     pub timeout_seconds: u64,
     #[serde(default)]
     pub investigation: Option<Investigation>,
+    /// Deployed snapshot of committed Git subtrees managed by `vardr apply`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<Deployment>,
     #[serde(default)]
     pub revision: u64,
     #[serde(default)]
     pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// Metadata for a job running from an immutable Git subtree release managed by `vardr apply`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Deployment {
+    /// Canonical absolute path to the source Git repository root.
+    pub repo: PathBuf,
+    /// Git ref to snapshot on explicit `vardr apply` (e.g. `main`).
+    pub r#ref: String,
+    /// Normalized relative file or directory paths extracted via `git archive`.
+    pub paths: Vec<String>,
+    /// Optional relative subdirectory inside the extracted release used as `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_subdir: Option<PathBuf>,
+    /// Currently active release directory ID under `releases/<job-id>/`.
+    pub active: String,
+    /// Full Git commit SHA of `ref` when `active` was deployed.
+    pub commit: String,
+    /// Latest Git commit SHA touching `paths` at `commit`; used for path-scoped staleness.
+    pub paths_commit: String,
+    /// SHA-256 hex digest of the deployment spec and extracted files.
+    pub digest: String,
+    /// Previous release directory ID retained for `vardr rollback`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+    /// Timestamp when the active release was deployed or restored.
+    pub deployed_at: DateTime<Utc>,
+}
+
+pub fn validate_git_ref(value: &str) -> Result<()> {
+    ensure!(
+        !value.is_empty()
+            && value.len() <= 256
+            && !value.starts_with('-')
+            && !value.starts_with('/')
+            && !value.ends_with('/')
+            && !value.contains("..")
+            && !value.contains("@{")
+            && !value.contains('\\')
+            && value.bytes().all(|b| b > 0x20
+                && b < 0x7f
+                && !matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[')),
+        "invalid Git ref: {value:?}"
+    );
+    Ok(())
+}
+
+pub fn validate_rel_path(path: &Path) -> Result<()> {
+    let raw = path.to_str().context("path must be valid UTF-8")?;
+    ensure!(
+        !raw.is_empty()
+            && !raw.starts_with('-')
+            && !raw.starts_with(':')
+            && !raw.contains('\0')
+            && path.components().all(|c| matches!(c, Component::Normal(_))),
+        "expected a relative path without traversal: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub fn validate_hex(value: &str, min_len: usize, max_len: usize, label: &str) -> Result<()> {
+    ensure!(
+        (min_len..=max_len).contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid {label}"
+    );
+    Ok(())
+}
+
+pub fn validate_release_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 80
+            && !id.starts_with('-')
+            && !id.ends_with('-')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-'),
+        "invalid release ID: {id:?}"
+    );
+    Ok(())
+}
+
+impl Deployment {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.repo.is_absolute(), "deployment repo must be absolute");
+        validate_git_ref(&self.r#ref)?;
+        ensure!(
+            !self.paths.is_empty() && self.paths.len() <= 256,
+            "deployment requires 1–256 relative paths"
+        );
+        for path in &self.paths {
+            validate_rel_path(Path::new(path))?;
+        }
+        if let Some(subdir) = &self.cwd_subdir {
+            validate_rel_path(subdir)?;
+        }
+        validate_release_id(&self.active)?;
+        validate_hex(&self.commit, 40, 64, "deployment commit SHA")?;
+        validate_hex(&self.paths_commit, 40, 64, "deployment paths_commit SHA")?;
+        validate_hex(&self.digest, 64, 64, "deployment digest")?;
+        if let Some(previous) = &self.previous {
+            validate_release_id(previous)?;
+            ensure!(
+                previous != &self.active,
+                "previous release must differ from active release"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Job {
@@ -316,6 +436,13 @@ impl Job {
                 (1..=86400).contains(&i.timeout_seconds),
                 "investigation timeout must be 1 second to one day"
             );
+        }
+        if let Some(d) = &self.deployment {
+            ensure!(
+                matches!(self.target, Target::Command { .. }),
+                "deployments require a command job"
+            );
+            d.validate()?;
         }
         Ok(())
     }

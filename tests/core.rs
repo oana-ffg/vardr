@@ -39,6 +39,7 @@ fn job(cwd: PathBuf, argv: &[&str]) -> Job {
         catch_up: false,
         timeout_seconds: 10,
         investigation: None,
+        deployment: None,
         revision: 0,
         updated_at: None,
     }

@@ -65,6 +65,15 @@ pub fn run(store: &Store, id: &str) -> Result<Run> {
 }
 
 pub fn run_scheduled(store: &Store, id: &str, revision: u64) -> Result<Option<Run>> {
+    run_scheduled_at(store, id, revision, None)
+}
+
+pub(crate) fn run_scheduled_at(
+    store: &Store,
+    id: &str,
+    revision: u64,
+    updated_at: Option<chrono::DateTime<Utc>>,
+) -> Result<Option<Run>> {
     let registry = store.transaction("registry")?;
     if !store.has_job(id)? {
         // Removed after its reservation; its history is gone, so record nothing.
@@ -72,7 +81,12 @@ pub fn run_scheduled(store: &Store, id: &str, revision: u64) -> Result<Option<Ru
     }
     let job = store.job(id)?;
     let lock = store.lock(&format!("run-{id}"));
-    let reason = if !job.enabled || job.revision != revision {
+    // A `vardr apply` or `vardr rollback` bumps `revision` without moving `updated_at`
+    // (its schedule and enablement are unchanged). Let a reserved due run proceed on
+    // the new release instead of dropping the occurrence.
+    let deploy_only_bump =
+        updated_at.is_some() && job.updated_at == updated_at && job.revision > revision;
+    let reason = if !job.enabled || (job.revision != revision && !deploy_only_bump) {
         Some("definition changed or paused before dispatch")
     } else if lock.is_err() {
         Some("another invocation of this job is already running")

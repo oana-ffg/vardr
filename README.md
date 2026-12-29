@@ -151,7 +151,7 @@ vardr investigate hello --enabled true
 vardr investigate hello --enabled false
 ```
 
-Use [`vardr apply`](docs/jobs.md#deploying-a-script-with-apply) to run a private snapshot of a script and its selected dependencies. Further source edits go live only when applied.
+Use [`vardr apply` and `vardr rollback`](docs/jobs.md#deploying-committed-subtrees-with-apply) to run command jobs from immutable snapshots of committed Git subtrees with stale-commit detection and automatic rollback retention. Further development edits go live only when explicitly applied.
 
 See [verification and current limits](docs/verification.md), [job definitions and agent targets](docs/jobs.md), [execution semantics](docs/execution.md), and [signed release operations](docs/releases.md).
 
