@@ -336,29 +336,41 @@ impl Store {
         self.save_locked(job, Baseline::Keep)
     }
     fn save_locked(&self, mut job: Job, baseline: Baseline) -> Result<Job> {
-        if let Some(dep) = &job.deployment {
-            let mut expected = self
-                .root
-                .join("releases")
-                .join(&job.id)
-                .join(&dep.active)
-                .join("files");
-            if let Some(subdir) = &dep.cwd_subdir {
-                expected = expected.join(subdir);
-            }
-            ensure!(
-                job.cwd == expected,
-                "job cwd ({}) does not match active deployment release ({}); clear `deployment` to switch back to direct mode",
-                job.cwd.display(),
-                expected.display()
-            );
-        }
         let path = self.root.join("jobs").join(format!("{}.json", job.id));
         let previous: Option<Job> = if path.try_exists()? {
             Some(read_json(&path)?)
         } else {
             None
         };
+        let releases_root = self.root.join("releases");
+        if let Some(dep) = &job.deployment {
+            let mut expected = releases_root.join(&job.id).join(&dep.active).join("files");
+            if let Some(subdir) = &dep.cwd_subdir {
+                expected = expected.join(subdir);
+            }
+            ensure!(
+                job.cwd == expected,
+                "job cwd ({}) does not match active deployment release ({}); clear `deployment` and restore `cwd` to switch back to direct mode",
+                job.cwd.display(),
+                expected.display()
+            );
+            ensure!(
+                expected.is_dir(),
+                "active deployment release directory ({}) does not exist; re-apply or return to direct mode",
+                expected.display()
+            );
+        } else if job.cwd.starts_with(&releases_root) {
+            let hint = previous
+                .as_ref()
+                .and_then(|p| p.deployment.as_ref())
+                .and_then(|d| d.original_cwd.as_ref())
+                .map(|orig| format!(" (e.g. {})", orig.display()))
+                .unwrap_or_default();
+            bail!(
+                "job cwd ({}) is inside Vardr's managed releases directory; restore `cwd`{hint} when clearing `deployment` to return to direct mode",
+                job.cwd.display()
+            );
+        }
         ensure!(
             job.revision == previous.as_ref().map_or(0, |x| x.revision),
             "job changed since it was read; fetch it again before saving"

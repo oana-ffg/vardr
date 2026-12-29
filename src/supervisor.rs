@@ -322,7 +322,9 @@ fn supervise(
                 let _records = records.lock().unwrap_or_else(|e| e.into_inner());
                 store.prune(&id, settings.retained_runs)?;
             }
-            crate::deploy::prune_while_run_locked(store, &id)?;
+            if let Err(error) = crate::deploy::prune_while_run_locked(store, &id) {
+                eprintln!("vardr: warning: failed to prune old releases for {id}: {error:#}");
+            }
             if record.status == "stopped" {
                 return Ok(());
             }

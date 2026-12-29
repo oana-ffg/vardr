@@ -33,7 +33,7 @@ enum Commands {
     Put {
         file: PathBuf,
     },
-    /// Archive committed Git subtrees into an immutable release and switch the job's cwd to it.
+    /// Snapshot committed Git subtrees into an immutable release and switch the job's cwd to it.
     Apply(deploy::ApplyOptions),
     /// Roll a deployed job back to its retained previous release without touching the source repo.
     Rollback(deploy::RollbackOptions),

@@ -438,7 +438,15 @@ fn apply_one(store: &Store, options: ApplyOptions) -> Result<ApplyReport> {
         total_bytes: tree.total_bytes,
         created_at: now,
     };
-    publish_release(&releases_base, &release_dir, &manifest, &tree, intact)?;
+    publish_release(
+        store,
+        &job.id,
+        &releases_base,
+        &release_dir,
+        &manifest,
+        &tree,
+        intact,
+    )?;
 
     let deployment = Deployment {
         repo: spec.repo.clone(),
@@ -621,12 +629,42 @@ pub fn inspect_jobs(jobs: &[Job]) -> BTreeMap<String, DeploymentStatus> {
         let handles: Vec<_> = groups
             .into_iter()
             .map(|((repo, git_ref, paths), group_jobs)| {
-                scope.spawn(move || inspect_group(&repo, &git_ref, &paths, &group_jobs))
+                let fallback_jobs: Vec<(String, Deployment)> = group_jobs
+                    .iter()
+                    .map(|j| (j.id.clone(), j.deployment.clone().unwrap()))
+                    .collect();
+                let handle =
+                    scope.spawn(move || inspect_group(&repo, &git_ref, &paths, &group_jobs));
+                (fallback_jobs, handle)
             })
             .collect();
         handles
             .into_iter()
-            .map(|handle| handle.join().unwrap_or_default())
+            .map(|(fallback_jobs, handle)| {
+                handle.join().unwrap_or_else(|_| {
+                    fallback_jobs
+                        .into_iter()
+                        .map(|(id, dep)| {
+                            (
+                                id.clone(),
+                                DeploymentStatus {
+                                    id,
+                                    active: dep.active,
+                                    repo: dep.repo,
+                                    r#ref: dep.r#ref,
+                                    commit: dep.commit,
+                                    paths_commit: dep.paths_commit,
+                                    latest_commit: None,
+                                    latest_paths_commit: None,
+                                    stale: false,
+                                    commits_behind: None,
+                                    error: Some("deployment status check panicked".into()),
+                                },
+                            )
+                        })
+                        .collect()
+                })
+            })
             .collect()
     });
 
@@ -669,6 +707,28 @@ fn inspect_group(
 
     for job in jobs {
         let dep = job.deployment.as_ref().expect("grouped by deployment");
+        if !job.cwd.is_dir() {
+            out.push((
+                job.id.clone(),
+                DeploymentStatus {
+                    id: job.id.clone(),
+                    active: dep.active.clone(),
+                    repo: dep.repo.clone(),
+                    r#ref: dep.r#ref.clone(),
+                    commit: dep.commit.clone(),
+                    paths_commit: dep.paths_commit.clone(),
+                    latest_commit: None,
+                    latest_paths_commit: None,
+                    stale: false,
+                    commits_behind: None,
+                    error: Some(format!(
+                        "active release directory is missing: {}",
+                        job.cwd.display()
+                    )),
+                },
+            ));
+            continue;
+        }
         let status = match &resolved {
             Ok((latest_commit, latest_paths_commit)) => {
                 let stale = latest_paths_commit != &dep.paths_commit;
@@ -907,9 +967,10 @@ fn run_git(
     let repo_str = repo
         .to_str()
         .context("Git repository path must be valid UTF-8")?;
-    let mut argv = Vec::with_capacity(args.len() + 5);
+    let mut argv = Vec::with_capacity(args.len() + 6);
     argv.push("git".into());
     argv.push("--no-optional-locks".into());
+    argv.push("--no-replace-objects".into());
     argv.push("--literal-pathspecs".into());
     argv.push("-C".into());
     argv.push(repo_str.into());
@@ -1026,16 +1087,20 @@ fn count_commits_behind(
 ) -> Option<u64> {
     let mut args = vec![
         "rev-list".into(),
+        "--left-right".into(),
         "--count".into(),
-        format!("{from_commit}..{to_commit}"),
+        format!("{from_commit}...{to_commit}"),
         "--".into(),
     ];
     args.extend(paths.iter().cloned());
     let out = run_git(repo, &args, None, 4096, timeout).ok()?;
-    let count = String::from_utf8(out).ok()?.trim().parse::<u64>().ok()?;
-    // If `to_commit != from_commit` yet `from..to` has 0 commits, the ref moved
-    // backwards (to an ancestor); return `None` so callers report "diverged" instead of "0 behind".
-    (count > 0).then_some(count)
+    let text = String::from_utf8(out).ok()?;
+    let mut parts = text.split_whitespace();
+    let ahead: u64 = parts.next()?.parse().ok()?;
+    let behind: u64 = parts.next()?.parse().ok()?;
+    // Pure fast-forward has `ahead == 0 && behind > 0`. If `ahead > 0` (rewound or
+    // rewritten history) or `behind == 0`, return `None` so callers report "diverged".
+    (ahead == 0 && behind > 0).then_some(behind)
 }
 
 /// Extract exact committed blobs via `git ls-tree -r -z` + `git cat-file --batch`,
@@ -1273,21 +1338,26 @@ fn reject_live_repo_references(
         } else {
             None
         };
-        if let Some(candidate) = candidate
-            && let Some(rel) = path_inside_deployed_subtrees(&candidate, &spec.repo, &spec.paths)
-        {
-            let suggested = match &spec.cwd_subdir {
-                Some(sub) => rel.strip_prefix(sub).unwrap_or(&rel).to_owned(),
-                None => rel,
-            };
-            bail!(
-                "argv[{index}] ({arg}) points directly into the live source repo's deployed files; update it to a release-relative path (e.g. {:?}) before running `vardr apply`",
-                suggested.to_string_lossy()
-            );
+        if let Some(candidate) = candidate {
+            if resolve_candidate(&candidate).as_deref() == Some(spec.repo.as_path()) {
+                bail!(
+                    "argv[{index}] ({arg}) points directly to the live source repository root; avoid switching back into the live checkout before running `vardr apply`"
+                );
+            }
+            if let Some(rel) = path_inside_deployed_subtrees(&candidate, &spec.repo, &spec.paths) {
+                let suggested = match &spec.cwd_subdir {
+                    Some(sub) => rel.strip_prefix(sub).unwrap_or(&rel).to_owned(),
+                    None => rel,
+                };
+                bail!(
+                    "argv[{index}] ({arg}) points directly into the live source repo's deployed files; update it to a release-relative path (e.g. {:?}) before running `vardr apply`",
+                    suggested.to_string_lossy()
+                );
+            }
         }
         if let Some(embedded) = find_embedded_repo_path(arg, &repo_roots, &spec.paths) {
             bail!(
-                "argv[{index}] contains a live source repo reference ({embedded:?}) inside deployed paths; use a release-relative path before running `vardr apply`"
+                "argv[{index}] contains a live source repo reference ({embedded:?}); use a release-relative path before running `vardr apply`"
             );
         }
     }
@@ -1344,6 +1414,30 @@ fn verify_relative_argv_present(
         if index == 0 && !arg.contains('/') {
             continue;
         }
+        // For `python -m pkg.submod`, verify the top-level package/module if it currently resolves in cwd.
+        if index > 0 && argv[index - 1] == "-m" && !arg.contains('/') {
+            let top = arg.split('.').next().unwrap_or(arg);
+            let pkg_dir = Path::new(top);
+            let mod_file = PathBuf::from(format!("{top}.py"));
+            let exists_in_cwd =
+                current_cwd.join(pkg_dir).is_dir() || current_cwd.join(&mod_file).is_file();
+            if exists_in_cwd {
+                let rel_dir = match &spec.cwd_subdir {
+                    Some(sub) => clean_lexical(&sub.join(pkg_dir)),
+                    None => pkg_dir.to_owned(),
+                };
+                let rel_file = match &spec.cwd_subdir {
+                    Some(sub) => clean_lexical(&sub.join(&mod_file)),
+                    None => mod_file,
+                };
+                ensure!(
+                    release_dirs.contains(&rel_dir) || tree.files.contains_key(&rel_file),
+                    "argv[{index}] (-m {arg:?}) resolves under current cwd ({}) but not under the new release cwd; pass --cwd-subdir before applying",
+                    current_cwd.display()
+                );
+            }
+            continue;
+        }
         let arg_path = Path::new(arg);
         if arg_path.is_absolute() {
             continue;
@@ -1355,7 +1449,9 @@ fn verify_relative_argv_present(
             Some(sub) => clean_lexical(&sub.join(arg_path)),
             None => clean_lexical(arg_path),
         };
-        let in_release = tree.files.contains_key(&target_rel) || release_dirs.contains(&target_rel);
+        let in_release = target_rel.as_os_str().is_empty()
+            || tree.files.contains_key(&target_rel)
+            || release_dirs.contains(&target_rel);
         ensure!(
             in_release,
             "argv[{index}] ({arg:?}) exists under current cwd ({}) but not under the new release cwd; pass --cwd-subdir or update argv before applying",
@@ -1365,45 +1461,103 @@ fn verify_relative_argv_present(
     Ok(())
 }
 
+fn collapse_slashes(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut prev_slash = false;
+    for ch in value.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
+fn is_shell_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'\n'
+            | b'\r'
+            | b'\''
+            | b'"'
+            | b'`'
+            | b':'
+            | b';'
+            | b')'
+            | b'}'
+            | b']'
+            | b','
+            | b'&'
+            | b'|'
+            | b'<'
+            | b'>'
+            | b'\\'
+    )
+}
+
+fn is_left_path_boundary(bytes: &[u8], start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    let prev = bytes[start - 1];
+    if !matches!(
+        prev,
+        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' | b'/'
+    ) {
+        return true;
+    }
+    // Also recognize attached short options such as `-I/repo/scripts` or `-C/repo`.
+    start >= 2
+        && bytes[start - 2] == b'-'
+        && prev.is_ascii_alphabetic()
+        && (start == 2 || is_shell_delimiter(bytes[start - 3]))
+}
+
 fn find_embedded_repo_path(
     arg: &str,
     repo_roots: &[String],
     deployed_paths: &[String],
 ) -> Option<String> {
-    let bytes = arg.as_bytes();
+    let collapsed = collapse_slashes(arg);
+    let bytes = collapsed.as_bytes();
     for root in repo_roots {
+        // 1. Deployed subtrees inside the repo (e.g. `/repo/scripts/a.py`).
         for deployed in deployed_paths {
             let needle = format!("{root}/{deployed}");
             let mut search_from = 0usize;
-            while let Some(rel_idx) = arg[search_from..].find(&needle) {
+            while let Some(rel_idx) = collapsed[search_from..].find(&needle) {
                 let start = search_from + rel_idx;
                 let end = start + needle.len();
-                let left_ok = start == 0
-                    || !matches!(
-                        bytes[start - 1],
-                        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' | b'/'
-                    );
-                let right_ok = end == bytes.len()
-                    || matches!(
-                        bytes[end],
-                        b'/' | b' '
-                            | b'\t'
-                            | b'\n'
-                            | b'\r'
-                            | b'\''
-                            | b'"'
-                            | b':'
-                            | b';'
-                            | b')'
-                            | b','
-                            | b'}'
-                            | b']'
-                    );
+                let left_ok = is_left_path_boundary(bytes, start);
+                let right_ok =
+                    end == bytes.len() || bytes[end] == b'/' || is_shell_delimiter(bytes[end]);
                 if left_ok && right_ok {
                     return Some(needle);
                 }
                 search_from = start + 1;
             }
+        }
+        // 2. Bare repo root as a complete path token (e.g. `cd /repo && ...` or `env -C /repo`),
+        //    while still allowing non-deployed subpaths like `/repo/.venv/bin/python`.
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = collapsed[search_from..].find(root.as_str()) {
+            let start = search_from + rel_idx;
+            let end = start + root.len();
+            let left_ok = is_left_path_boundary(bytes, start);
+            let right_ok = end == bytes.len()
+                || is_shell_delimiter(bytes[end])
+                || (bytes[end] == b'/'
+                    && (end + 1 == bytes.len() || is_shell_delimiter(bytes[end + 1])));
+            if left_ok && right_ok {
+                return Some(root.clone());
+            }
+            search_from = start + 1;
         }
     }
     None
@@ -1461,6 +1615,8 @@ fn path_inside_deployed_subtrees(
 }
 
 fn publish_release(
+    store: &Store,
+    id: &str,
     base: &Path,
     dest: &Path,
     manifest: &ReleaseManifest,
@@ -1527,28 +1683,42 @@ fn publish_release(
         }
     }
 
-    // If a damaged or partial release already occupies `dest`, move it aside to `.trash-*`
-    // before moving the verified staging tree into place.
-    let mut replaced_trash = None;
+    // If a damaged or partial release already occupies `dest`, require the job to be idle
+    // (holding both `registry` and `run-<id>`) so we never yank files out from under an
+    // active process or expose a missing-directory gap to a scheduled dispatch.
     if dest.try_exists()? {
         reject_symlinks(dest)?;
+        let registry_lock = store.transaction("registry")?;
+        let run_lock = store.lock(&format!("run-{id}")).with_context(|| {
+            format!(
+                "cannot repair damaged release {} while job {id} is running; wait for it to finish or pause it before re-applying",
+                dest.file_name().map_or_else(
+                    || dest.display().to_string(),
+                    |n| n.to_string_lossy().into_owned()
+                )
+            )
+        })?;
         let trash = base.join(format!(".trash-{}", uuid::Uuid::new_v4()));
         fs::rename(dest, &trash)
             .with_context(|| format!("cannot replace damaged release {}", dest.display()))?;
-        replaced_trash = Some(trash);
-    }
-
-    let stage_path = stage.keep();
-    if let Err(err) = fs::rename(&stage_path, dest) {
-        let _ = remove_readonly_tree(&stage_path);
-        if let Some(trash) = replaced_trash {
+        let stage_path = stage.keep();
+        let swap = fs::rename(&stage_path, dest);
+        if let Err(err) = swap {
             let _ = fs::rename(&trash, dest);
+            drop(run_lock);
+            drop(registry_lock);
+            let _ = remove_readonly_tree(&stage_path);
+            return Err(err).with_context(|| format!("cannot publish release {}", dest.display()));
         }
-        return Err(err).with_context(|| format!("cannot publish release {}", dest.display()));
-    }
-
-    if let Some(trash) = replaced_trash {
+        drop(run_lock);
+        drop(registry_lock);
         let _ = remove_readonly_tree(&trash);
+    } else {
+        let stage_path = stage.keep();
+        if let Err(err) = fs::rename(&stage_path, dest) {
+            let _ = remove_readonly_tree(&stage_path);
+            return Err(err).with_context(|| format!("cannot publish release {}", dest.display()));
+        }
     }
 
     for dir in base.ancestors().take(3) {
@@ -1595,15 +1765,23 @@ fn prune_releases_under_apply_lock(store: &Store, id: &str) -> Result<(Vec<Strin
 /// then renames stale releases and leftover `.staging-*` directories to `.trash-*`.
 fn stage_prune_locked(store: &Store, id: &str, base: &Path) -> Result<(Vec<String>, Vec<PathBuf>)> {
     reject_symlinks(base)?;
-    let (active, previous) = if store.has_job(id)? {
+    let mut keep = BTreeSet::new();
+    if store.has_job(id)? {
         let job = store.job(id)?;
-        match job.deployment {
-            Some(dep) => (Some(dep.active), dep.previous),
-            None => (None, None),
+        if let Some(dep) = job.deployment {
+            keep.insert(dep.active);
+            if let Some(prev) = dep.previous {
+                keep.insert(prev);
+            }
         }
-    } else {
-        (None, None)
-    };
+        // Defense in depth: never prune whichever release directory contains `job.cwd`.
+        if let Ok(rel) = job.cwd.strip_prefix(base)
+            && let Some(Component::Normal(first)) = rel.components().next()
+            && let Some(name) = first.to_str()
+        {
+            keep.insert(name.to_owned());
+        }
+    }
 
     let mut pruned_ids = Vec::new();
     let mut trashed = Vec::new();
@@ -1614,7 +1792,7 @@ fn stage_prune_locked(store: &Store, id: &str, base: &Path) -> Result<(Vec<Strin
             trashed.push(entry.path());
             continue;
         }
-        if active.as_deref() == Some(name.as_str()) || previous.as_deref() == Some(name.as_str()) {
+        if keep.contains(&name) {
             continue;
         }
         let is_release = validate_release_id(&name).is_ok();

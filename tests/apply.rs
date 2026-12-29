@@ -1244,3 +1244,377 @@ fn continuous_job_restarts_and_prunes_old_releases_on_apply_and_rollback() {
     }
     let _ = scheduler.wait();
 }
+
+#[test]
+fn m5_clearing_deployment_without_restoring_cwd_is_rejected_and_missing_release_rejected() {
+    let f = Fixture::new();
+    f.write("scripts/a.py", "print('ok')\n");
+    f.commit("v1");
+
+    f.put_job(json!({
+        "id": "optout",
+        "name": "Opt-out safety",
+        "purpose": "Verify M5 opt-out guard",
+        "cwd": f.repo,
+        "target": {
+            "type": "command",
+            "argv": [python3(), "scripts/a.py"]
+        },
+        "schedule": {"type": "manual"}
+    }));
+    f.json(&[
+        "apply",
+        "optout",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "scripts",
+    ]);
+
+    // Clearing `deployment` while leaving `cwd` under `releases/` must be rejected with original_cwd hint.
+    let saved = f.json(&["show", "optout"]);
+    let mut bad = saved.clone();
+    bad.as_object_mut().unwrap().remove("deployment");
+    let out = f.put_job_raw(bad);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("managed releases directory") && stderr.contains(f.repo.to_str().unwrap()),
+        "expected managed releases error naming original_cwd, got: {stderr}"
+    );
+
+    // Removing the job and trying to re-import its old JSON (whose release is gone) must also fail.
+    f.json(&["remove", "optout"]);
+    let mut reimport = saved;
+    reimport["revision"] = json!(0);
+    let out2 = f.put_job_raw(reimport);
+    assert!(!out2.status.success());
+    assert!(
+        String::from_utf8_lossy(&out2.stderr).contains("does not exist"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+}
+
+#[test]
+fn h4_rejects_all_embedded_live_path_forms_while_allowing_non_deployed_subpaths() {
+    let f = Fixture::new();
+    f.write("scripts/a.py", "print('a')\n");
+    f.write("data/input.json", "{}\n");
+    f.commit("v1");
+
+    let repo = f.repo.display();
+    let bad_argvs: Vec<(&str, Vec<String>, &str)> = vec![
+        (
+            "cd-and",
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("cd {repo} && {} scripts/a.py", python3()),
+            ],
+            "scripts",
+        ),
+        (
+            "env-c",
+            vec![
+                "/usr/bin/env".into(),
+                "-C".into(),
+                format!("{repo}"),
+                python3().into(),
+                "scripts/a.py".into(),
+            ],
+            "scripts",
+        ),
+        (
+            "cd-scripts-no-space",
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("cd {repo}/scripts&&{} a.py", python3()),
+            ],
+            "scripts",
+        ),
+        (
+            "pipe-no-space",
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("{} {repo}/scripts/a.py|cat", python3()),
+            ],
+            "scripts/a.py",
+        ),
+        (
+            "double-slash",
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("{} {repo}//scripts/a.py", python3()),
+            ],
+            "scripts",
+        ),
+        (
+            "file-uri",
+            vec![
+                python3().into(),
+                "scripts/a.py".into(),
+                format!("file://{repo}/scripts/a.py"),
+            ],
+            "scripts",
+        ),
+        (
+            "short-opt",
+            vec![
+                python3().into(),
+                format!("-I{repo}/scripts"),
+                "scripts/a.py".into(),
+            ],
+            "scripts",
+        ),
+    ];
+
+    for (id, argv, path) in bad_argvs {
+        f.put_job(json!({
+            "id": id,
+            "name": id,
+            "purpose": "H4 rejection case",
+            "cwd": f.repo,
+            "target": {"type": "command", "argv": argv},
+            "schedule": {"type": "manual"}
+        }));
+        let out = f.run(&[
+            "apply",
+            id,
+            "--repo",
+            f.repo.to_str().unwrap(),
+            "--ref",
+            "main",
+            "--path",
+            path,
+        ]);
+        assert!(
+            !out.status.success(),
+            "case {id} unexpectedly succeeded:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Legitimate non-deployed data subpath inside the repo MUST still be allowed.
+    f.put_job(json!({
+        "id": "data-arg-ok",
+        "name": "External data arg",
+        "purpose": "Non-deployed data path under repo stays allowed",
+        "cwd": f.repo,
+        "target": {
+            "type": "command",
+            "argv": [python3(), "scripts/a.py", format!("{repo}/data/input.json")]
+        },
+        "schedule": {"type": "manual"}
+    }));
+    let ok = f.json(&[
+        "apply",
+        "data-arg-ok",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "scripts",
+    ]);
+    assert_eq!(ok["changed"], true);
+}
+
+#[test]
+fn m3_repair_refuses_while_running_and_m4_dot_and_module_checks_work() {
+    let f = Fixture::new();
+    f.write("scripts/a.py", "import sys\nprint('ok', sys.argv[1:])\n");
+    f.write("src/pkg/__init__.py", "");
+    f.write("src/pkg/cli.py", "print('pkg-cli')\n");
+    f.commit("v1");
+
+    // M4: `.` argument MUST NOT be falsely rejected on first apply.
+    f.put_job(json!({
+        "id": "dot-arg",
+        "name": "Dot arg job",
+        "purpose": "Allow `.` relative argument on first apply",
+        "cwd": f.repo,
+        "target": {
+            "type": "command",
+            "argv": [python3(), "scripts/a.py", "."]
+        },
+        "schedule": {"type": "manual"}
+    }));
+    let applied = f.json(&[
+        "apply",
+        "dot-arg",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "scripts",
+    ]);
+    assert_eq!(applied["changed"], true);
+    let release_cwd = PathBuf::from(applied["cwd"].as_str().unwrap());
+
+    // M4: `python3 -m pkg.cli` from cwd `/repo/src` without `--cwd-subdir src` MUST be rejected.
+    f.put_job(json!({
+        "id": "dotted-mod",
+        "name": "Dotted module",
+        "purpose": "Reject -m pkg.cli without --cwd-subdir",
+        "cwd": f.repo.join("src"),
+        "target": {
+            "type": "command",
+            "argv": [python3(), "-B", "-m", "pkg.cli"]
+        },
+        "schedule": {"type": "manual"}
+    }));
+    let bad_mod = f.run(&[
+        "apply",
+        "dotted-mod",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "src",
+    ]);
+    assert!(!bad_mod.status.success());
+    assert!(String::from_utf8_lossy(&bad_mod.stderr).contains("--cwd-subdir"));
+
+    // With `--cwd-subdir src`, it applies and runs cleanly.
+    f.json(&[
+        "apply",
+        "dotted-mod",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "src",
+        "--cwd-subdir",
+        "src",
+    ]);
+    f.json(&["run", "dotted-mod"]);
+    assert_eq!(
+        f.json(&["--json", "logs", "dotted-mod"])["text"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "pkg-cli"
+    );
+
+    // M3: Damage active release of `dot-arg`, hold `run-dot-arg`, verify repair refuses cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            release_cwd.join("scripts"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    fs::remove_file(release_cwd.join("scripts/a.py")).unwrap();
+
+    let store = Store::open(f.home.canonicalize().unwrap()).unwrap();
+    let run_lock = store.lock("run-dot-arg").unwrap();
+    let busy_repair = f.run(&["apply", "dot-arg"]);
+    assert!(!busy_repair.status.success());
+    assert!(
+        String::from_utf8_lossy(&busy_repair.stderr).contains("while job dot-arg is running"),
+        "stderr: {}",
+        String::from_utf8_lossy(&busy_repair.stderr)
+    );
+    drop(run_lock);
+
+    // Once idle, repair succeeds atomically.
+    let repaired = f.json(&["apply", "dot-arg"]);
+    assert_eq!(repaired["changed"], true);
+    f.json(&["run", "dot-arg"]);
+    assert!(
+        f.json(&["--json", "logs", "dot-arg"])["text"]
+            .as_str()
+            .unwrap()
+            .contains("ok")
+    );
+}
+
+#[test]
+fn prune_error_keeps_successful_run_ok_and_git_replace_and_amend_divergence_handled() {
+    let f = Fixture::new();
+    f.write("scripts/a.py", "print('orig')\n");
+    let c1 = f.commit("v1");
+
+    // Nit: git replace ref must be ignored (--no-replace-objects).
+    let fake_blob = Command::new("git")
+        .arg("-C")
+        .arg(&f.repo)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        fake_blob
+            .stdin
+            .as_ref()
+            .unwrap()
+            .write_all(b"print('REPLACED')\n")
+            .unwrap();
+    }
+    let fake_out = fake_blob.wait_with_output().unwrap();
+    let fake_oid = String::from_utf8_lossy(&fake_out.stdout).trim().to_owned();
+    let real_oid = git(&f.repo, &["rev-parse", &format!("{c1}:scripts/a.py")]);
+    git(&f.repo, &["replace", &real_oid, &fake_oid]);
+
+    f.put_job(json!({
+        "id": "pwarn",
+        "name": "Prune warning and git replace",
+        "purpose": "Verify prune failure does not fail run and --no-replace-objects works",
+        "cwd": f.repo,
+        "target": {
+            "type": "command",
+            "argv": [python3(), "scripts/a.py"]
+        },
+        "schedule": {"type": "manual"}
+    }));
+    f.json(&[
+        "apply",
+        "pwarn",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "scripts",
+    ]);
+
+    // Plant a symlink inside `.trash-bad` so `prune_while_run_locked` returns an error.
+    let trash_bad = f.home.join("releases/pwarn/.trash-bad");
+    fs::create_dir_all(&trash_bad).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/tmp", trash_bad.join("link")).unwrap();
+
+    // `vardr run` MUST still succeed (exit 0, status "succeeded") and execute `orig` (not REPLACED).
+    let run = f.json(&["run", "pwarn"]);
+    assert_eq!(run["status"], "succeeded");
+    assert_eq!(
+        f.json(&["--json", "logs", "pwarn"])["text"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "orig"
+    );
+
+    // L3: Rewriting history (`git commit --amend`) must report diverged (commits_behind: null), not "1 behind".
+    f.write("scripts/a.py", "print('amended')\n");
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "--amend", "-m", "amended v1"]);
+    let st = f.json(&["status"]);
+    assert_eq!(st["deployments"][0]["stale"], true);
+    assert!(st["deployments"][0].get("commits_behind").is_none());
+    let list_text = String::from_utf8_lossy(&f.run(&["list"]).stdout).into_owned();
+    assert!(list_text.contains("stale: diverged"), "got:\n{list_text}");
+}

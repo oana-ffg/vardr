@@ -174,7 +174,9 @@ pub(crate) fn run_job(store: &Store, job: Job, _lock: crate::store::Lock) -> Res
         store.record(&record)?;
     }
     store.prune(id, settings.retained_runs)?;
-    crate::deploy::prune_while_run_locked(store, id)?;
+    if let Err(error) = crate::deploy::prune_while_run_locked(store, id) {
+        eprintln!("vardr: warning: failed to prune old releases for {id}: {error:#}");
+    }
     Ok(record)
 }
 

@@ -275,7 +275,7 @@ pub struct Deployment {
     pub repo: PathBuf,
     /// Git ref to snapshot on explicit `vardr apply` (e.g. `main`).
     pub r#ref: String,
-    /// Normalized relative file or directory paths extracted via `git archive`.
+    /// Normalized relative file or directory paths extracted from Git.
     pub paths: Vec<String>,
     /// Optional relative subdirectory inside the extracted release used as `cwd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
