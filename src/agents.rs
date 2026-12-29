@@ -62,6 +62,7 @@ fn dispatch(
                 "exec".into(),
                 "--sandbox".into(),
                 "read-only".into(),
+                "--skip-git-repo-check".into(),
             ];
             if let Some(model) = model {
                 argv.extend(["--model".into(), model.clone()]);

@@ -99,6 +99,11 @@ pub fn resolve_home(explicit: Option<PathBuf>) -> Result<Home> {
     })
 }
 
+enum Baseline {
+    Reset,
+    Keep,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
@@ -205,8 +210,12 @@ impl Store {
         let _state = self.transaction(&format!("state-{id}"))?;
         let state = self.root.join("state").join(format!("{id}.json"));
         let runs = self.root.join("runs").join(id);
+        let releases = self.root.join("releases").join(id);
         ensure!(
-            path.try_exists()? || state.try_exists()? || runs.try_exists()?,
+            path.try_exists()?
+                || state.try_exists()?
+                || runs.try_exists()?
+                || releases.try_exists()?,
             "{}",
             missing_job(id)
         );
@@ -267,12 +276,13 @@ impl Store {
             fs::remove_dir_all(&runs)?;
             sync_parent(&runs)?;
         }
+        remove_readonly_tree(&releases)?;
         Ok(())
     }
     pub fn save(&self, job: Job) -> Result<Job> {
         job.validate()?;
         let _lock = self.transaction("registry")?;
-        self.save_locked(job)
+        self.save_locked(job, Baseline::Reset)
     }
     /// Apply a field edit (pause, resume, reschedule, investigate) to the current
     /// definition while holding the registry lock. Concurrent edits serialize
@@ -293,15 +303,78 @@ impl Store {
             return Ok(current);
         }
         job.validate()?;
-        self.save_locked(job)
+        self.save_locked(job, Baseline::Reset)
     }
-    fn save_locked(&self, mut job: Job) -> Result<Job> {
+    /// Deploying or rolling back code must not postpone the next occurrence or
+    /// discard overdue work. Keep this separate from general edits so a changed
+    /// schedule cannot inherit the old schedule's cursor.
+    pub fn switch_deployment(
+        &self,
+        id: &str,
+        revision: u64,
+        cwd: PathBuf,
+        deployment: Deployment,
+    ) -> Result<Job> {
+        let _lock = self.transaction("registry")?;
+        let mut job = self.job(id)?;
+        job.validate()?;
+        ensure!(
+            job.id == id && job.revision == revision,
+            "job changed during apply"
+        );
+        ensure!(
+            matches!(job.target, Target::Command { .. }),
+            "deployments require a command job"
+        );
+        ensure!(cwd.is_absolute(), "expected an absolute release directory");
+        deployment.validate()?;
+        if job.cwd == cwd && job.deployment.as_ref() == Some(&deployment) {
+            return Ok(job);
+        }
+        job.cwd = cwd;
+        job.deployment = Some(deployment);
+        self.save_locked(job, Baseline::Keep)
+    }
+    fn save_locked(&self, mut job: Job, baseline: Baseline) -> Result<Job> {
         let path = self.root.join("jobs").join(format!("{}.json", job.id));
         let previous: Option<Job> = if path.try_exists()? {
             Some(read_json(&path)?)
         } else {
             None
         };
+        let releases_root = self.root.join("releases");
+        let cleaned_cwd = clean_lexical(&job.cwd);
+        if let Some(dep) = &job.deployment {
+            let mut expected = releases_root.join(&job.id).join(&dep.active).join("files");
+            if let Some(subdir) = &dep.cwd_subdir {
+                expected = expected.join(subdir);
+            }
+            ensure!(
+                job.cwd == expected,
+                "job cwd ({}) does not match active deployment release ({}); clear `deployment` and restore `cwd` to switch back to direct mode",
+                job.cwd.display(),
+                expected.display()
+            );
+            let deployment_unchanged = previous
+                .as_ref()
+                .is_some_and(|p| p.cwd == job.cwd && p.deployment == job.deployment);
+            ensure!(
+                deployment_unchanged || expected.is_dir(),
+                "active deployment release directory ({}) does not exist; re-apply or return to direct mode",
+                expected.display()
+            );
+        } else if cleaned_cwd.starts_with(&releases_root) {
+            let hint = previous
+                .as_ref()
+                .and_then(|p| p.deployment.as_ref())
+                .and_then(|d| d.original_cwd.as_ref())
+                .map(|orig| format!(" (e.g. {})", orig.display()))
+                .unwrap_or_default();
+            bail!(
+                "job cwd ({}) is inside Vardr's managed releases directory; restore `cwd`{hint} when clearing `deployment` to return to direct mode",
+                job.cwd.display()
+            );
+        }
         ensure!(
             job.revision == previous.as_ref().map_or(0, |x| x.revision),
             "job changed since it was read; fetch it again before saving"
@@ -310,7 +383,9 @@ impl Store {
             Some(previous) => previous.revision,
             None => self.removed_revision(&job.id)?,
         } + 1;
-        job.updated_at = Some(Utc::now());
+        if matches!(baseline, Baseline::Reset) {
+            job.updated_at = Some(Utc::now());
+        }
         // The scheduler uses updated_at as a floor after a definition change. This avoids
         // a second state-file write, and prevents stale cursors from replaying old work.
         write_json(&path, &job)?;
@@ -492,6 +567,67 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write_json_atomically(path, value, true)
+}
+
+pub(crate) fn clean_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Remove a directory tree that may contain read-only (`0500`/`0400`) release files,
+/// refusing to traverse symlinks.
+pub fn remove_readonly_tree(path: &Path) -> Result<()> {
+    reject_symlinks(path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "refusing to follow symlink {}",
+        path.display()
+    );
+    if meta.is_dir() {
+        remove_dir_recursive(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    sync_parent(path)?;
+    Ok(())
+}
+
+fn remove_dir_recursive(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    for entry in fs::read_dir(dir)? {
+        let child = entry?.path();
+        let meta = fs::symlink_metadata(&child)?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "refusing to follow symlink {}",
+            child.display()
+        );
+        if meta.is_dir() {
+            remove_dir_recursive(&child)?;
+        } else {
+            fs::remove_file(&child)?;
+        }
+    }
+    fs::remove_dir(dir)?;
+    Ok(())
 }
 fn write_json_atomically(path: &Path, value: &impl Serialize, durable: bool) -> Result<()> {
     reject_symlinks(path)?;

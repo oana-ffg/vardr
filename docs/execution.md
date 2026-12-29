@@ -12,7 +12,7 @@ Output streams into a per-run file with a default 1 MiB cap. Remaining output is
 - Daily schedules use the specified timezone. During a fall-back repeated hour, run once at the earlier occurrence. A nonexistent spring-forward time is skipped.
 - `catch_up: false`: occurrences more than 60 seconds late are skipped. A busy machine or concurrency limit can make a job late.
 - `catch_up: true`: after an interruption, coalesce missed occurrences into the latest one. Never replay a whole backlog.
-- New and edited definitions establish a fresh scheduling baseline. Pausing/resuming does not replay the time spent paused.
+- New and edited definitions establish a fresh scheduling baseline, except that `apply` and `rollback` preserve it when switching releases. Pausing/resuming does not replay the time spent paused.
 - Jobs compete by due time, oldest first. A manual run does not move the scheduled watermark.
 - Continuous jobs have no occurrences. Their run window's `until` is a wall-clock deadline stored in the definition, so restarts cannot reset it.
 

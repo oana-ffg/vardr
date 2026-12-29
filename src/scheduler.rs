@@ -374,7 +374,7 @@ fn dispatch_due(
             Ok(None)
         })();
         match result {
-            Ok(Some(due)) => candidates.push((due, job.id, job.revision)),
+            Ok(Some(due)) => candidates.push((due, job.id, job.revision, job.updated_at)),
             Ok(None) => (),
             Err(e) => {
                 errors.insert(format!("job:{}", job.id), format!("{e:#}"));
@@ -382,7 +382,7 @@ fn dispatch_due(
         }
     }
     candidates.sort();
-    for (due, id, revision) in candidates {
+    for (due, id, revision, updated_at) in candidates {
         if workers.tasks.len() >= settings.max_concurrency {
             break;
         }
@@ -408,7 +408,7 @@ fn dispatch_due(
         let local = store.clone();
         workers.tasks.insert(
             id.clone(),
-            thread::spawn(move || runner::run_scheduled(&local, &id, revision)),
+            thread::spawn(move || runner::run_scheduled_at(&local, &id, revision, updated_at)),
         );
     }
     Ok(errors)

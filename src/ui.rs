@@ -172,6 +172,7 @@ pub fn snapshot(store: &Store) -> Result<Value> {
     let inventory = store.jobs()?;
     let mut errors = inventory.errors;
     let mut jobs = Vec::new();
+    let statuses = crate::deploy::inspect_jobs(&inventory.jobs);
     for job in inventory.jobs {
         let latest = match store.runs(&job.id) {
             Ok(runs) => runs.into_iter().next(),
@@ -180,7 +181,8 @@ pub fn snapshot(store: &Store) -> Result<Value> {
                 None
             }
         };
-        jobs.push(json!({"job":job,"latest":latest}));
+        let deployment_status = statuses.get(&job.id).cloned();
+        jobs.push(json!({"job":job,"latest":latest,"deployment_status":deployment_status}));
     }
     let report = crate::heartbeat::read(store)?;
     let service = report.current();

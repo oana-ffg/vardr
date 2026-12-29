@@ -22,6 +22,39 @@ Optional fields: `project`, `machine`, `enabled` (default true), `catch_up` (def
 
 Arguments are passed directly, without shell interpolation. An explicit `/bin/sh -c` command is supported if a shell is part of the intended task. The environment is inherited from Vardr. Do not put credentials in argv or public job examples.
 
+## Deploying committed subtrees with apply
+
+**Snapshot deployment is optional and opt-in per job.** By default, command jobs run directly in the working directory you configure (`Direct` mode), and existing job definitions continue working unchanged without migration. Note that in direct mode, any edit saved in that working directory takes effect on the next scheduled run.
+
+To keep unfinished or uncommitted checkout edits out of scheduled and continuous runs without duplicating full repositories or virtual environments, deploy committed Git subtrees with `vardr apply`. Update the running Vardr scheduler to a version that supports `deployment` before applying your first job, because older schedulers reject unknown fields in job definitions.
+
+For example, for a saved command `["/usr/bin/python3", "scripts/check.py"]` (or `["/usr/bin/python3", "-m", "my_pkg"]` with `--cwd-subdir`):
+
+```sh
+vardr apply check --repo /abs/path/to/repo --ref main --path scripts --dry-run
+vardr apply check --repo /abs/path/to/repo --ref main --path scripts
+```
+
+`vardr apply` reads exact committed blobs directly from Git's object database (`git ls-tree -r -z` + `git cat-file --batch`) with `--no-optional-locks`, `--literal-pathspecs`, and inherited `GIT_*` overrides cleared. Uncommitted working-tree edits, untracked files, bytecode caches, and `.gitattributes` filters (`export-ignore`, `export-subst`, smudge/CRLF filters) are never applied. Symlinks, Git submodules, overlapping paths, missing paths, and traversal paths are rejected. Releases accept up to 4,096 regular files totaling 64 MiB.
+
+Each release is staged atomically and locked read-only under `releases/ID/<release-id>/files/` in Vardr's private home, then activated by setting the job's `cwd` to that release (or `files/<cwd-subdir>` when `--cwd-subdir` is set) via a revision-checked save. As a best-effort guard against accidental live-checkout references, `vardr apply` rejects `argv` entries (standalone or embedded paths) and `PYTHONPATH` / `NODE_PATH` entries that point directly into the source checkout, and on first apply checks that existing relative `argv` paths (and `-m` top-level modules) still resolve inside the release `cwd`. Shell command strings cannot be parsed exhaustively, so always use release-relative paths in `argv` (pass `--cwd-subdir` for module execution such as `python3 -m pkg.cli`) and pass any mutable data directories separately via flags or environment variables.
+
+After the first apply, Vardr remembers `repo`, `ref`, `paths`, `cwd_subdir`, and `original_cwd` on the job definition:
+
+- `vardr apply check --dry-run` previews the commit, file list, byte total, and SHA-256 digest without writing to disk.
+- `vardr apply check --expect DIGEST` pins the reviewed digest before activating.
+- `vardr apply --project NAME` re-applies every already-deployed job in that project, reporting per-job outcomes even if one job fails.
+- `vardr rollback check` switches immediately back to the retained previous release without touching the source Git repository, keeping the job's current `repo`/`ref` settings while restoring that release's `paths` and `cwd_subdir`. Rollback switches `cwd` and release metadata only; `argv` and `env` remain as currently configured on the job.
+- To return a job to direct mode, save it via `vardr put` with `cwd` restored to your working directory (recorded in `deployment.original_cwd`) and `deployment` omitted. Saving a job whose `cwd` disagrees with its `deployment` — or whose `deployment` is cleared while `cwd` still points into `releases/` — is rejected.
+
+### Retention and stale-commit checks
+
+Vardr keeps the active release plus one previous release for rollback (`active + 1`) and automatically prunes older releases when the job is idle — after `apply`, after a finished one-shot run, and between restarts of a continuous job. Pruning renames old releases aside before releasing locks so due occurrences are never dropped and partial deletes cannot corrupt a release. Removing a job (`vardr remove`) deletes its retained releases.
+
+Switching releases preserves the scheduling baseline so pending occurrences stay due and reserved dispatches are not dropped. Continuous jobs restart cleanly because their working directory changes.
+
+`vardr status`, `vardr list` (text and `--json`), and the dashboard perform parallel, deduplicated, read-only path-scoped checks (`git rev-list -n 1 <ref> -- <paths...>`) to flag when committed changes in the deployed subtrees have not been applied yet (or when the ref has diverged). Unrelated commits elsewhere in the repository do not trigger false staleness, and Vardr never auto-applies commits.
+
 ## Continuous jobs
 
 A continuous job keeps one process running while it is enabled, for watchers and similar long-lived commands:
