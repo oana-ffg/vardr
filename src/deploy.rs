@@ -1445,13 +1445,34 @@ fn verify_relative_argv_present(
         if !current_cwd.join(arg_path).exists() {
             continue;
         }
-        let target_rel = match &spec.cwd_subdir {
-            Some(sub) => clean_lexical(&sub.join(arg_path)),
-            None => clean_lexical(arg_path),
+        let combined = match &spec.cwd_subdir {
+            Some(sub) => sub.join(arg_path),
+            None => arg_path.to_owned(),
         };
-        let in_release = target_rel.as_os_str().is_empty()
-            || tree.files.contains_key(&target_rel)
-            || release_dirs.contains(&target_rel);
+        let mut depth: isize = 0;
+        let mut escapes_release = false;
+        for component in combined.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    depth -= 1;
+                    if depth < 0 {
+                        escapes_release = true;
+                        break;
+                    }
+                }
+                Component::Normal(_) => depth += 1,
+                _ => {
+                    escapes_release = true;
+                    break;
+                }
+            }
+        }
+        let target_rel = clean_lexical(&combined);
+        let in_release = !escapes_release
+            && (target_rel.as_os_str().is_empty()
+                || tree.files.contains_key(&target_rel)
+                || release_dirs.contains(&target_rel));
         ensure!(
             in_release,
             "argv[{index}] ({arg:?}) exists under current cwd ({}) but not under the new release cwd; pass --cwd-subdir or update argv before applying",
@@ -1688,8 +1709,18 @@ fn publish_release(
     // active process or expose a missing-directory gap to a scheduled dispatch.
     if dest.try_exists()? {
         reject_symlinks(dest)?;
-        let registry_lock = store.transaction("registry")?;
-        let run_lock = store.lock(&format!("run-{id}")).with_context(|| {
+        let stage_path = stage.keep();
+        let cleanup_stage = || {
+            let _ = remove_readonly_tree(&stage_path);
+        };
+        let registry_lock = match store.transaction("registry") {
+            Ok(lock) => lock,
+            Err(err) => {
+                cleanup_stage();
+                return Err(err);
+            }
+        };
+        let run_lock = match store.lock(&format!("run-{id}")).with_context(|| {
             format!(
                 "cannot repair damaged release {} while job {id} is running; wait for it to finish or pause it before re-applying",
                 dest.file_name().map_or_else(
@@ -1697,17 +1728,29 @@ fn publish_release(
                     |n| n.to_string_lossy().into_owned()
                 )
             )
-        })?;
+        }) {
+            Ok(lock) => lock,
+            Err(err) => {
+                drop(registry_lock);
+                cleanup_stage();
+                return Err(err);
+            }
+        };
         let trash = base.join(format!(".trash-{}", uuid::Uuid::new_v4()));
-        fs::rename(dest, &trash)
-            .with_context(|| format!("cannot replace damaged release {}", dest.display()))?;
-        let stage_path = stage.keep();
+        if let Err(err) = fs::rename(dest, &trash)
+            .with_context(|| format!("cannot replace damaged release {}", dest.display()))
+        {
+            drop(run_lock);
+            drop(registry_lock);
+            cleanup_stage();
+            return Err(err);
+        }
         let swap = fs::rename(&stage_path, dest);
         if let Err(err) = swap {
             let _ = fs::rename(&trash, dest);
             drop(run_lock);
             drop(registry_lock);
-            let _ = remove_readonly_tree(&stage_path);
+            cleanup_stage();
             return Err(err).with_context(|| format!("cannot publish release {}", dest.display()));
         }
         drop(run_lock);
@@ -1775,7 +1818,8 @@ fn stage_prune_locked(store: &Store, id: &str, base: &Path) -> Result<(Vec<Strin
             }
         }
         // Defense in depth: never prune whichever release directory contains `job.cwd`.
-        if let Ok(rel) = job.cwd.strip_prefix(base)
+        let cleaned_cwd = clean_lexical(&job.cwd);
+        if let Ok(rel) = cleaned_cwd.strip_prefix(base)
             && let Some(Component::Normal(first)) = rel.components().next()
             && let Some(name) = first.to_str()
         {

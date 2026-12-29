@@ -343,6 +343,7 @@ impl Store {
             None
         };
         let releases_root = self.root.join("releases");
+        let cleaned_cwd = clean_lexical(&job.cwd);
         if let Some(dep) = &job.deployment {
             let mut expected = releases_root.join(&job.id).join(&dep.active).join("files");
             if let Some(subdir) = &dep.cwd_subdir {
@@ -354,12 +355,15 @@ impl Store {
                 job.cwd.display(),
                 expected.display()
             );
+            let deployment_unchanged = previous
+                .as_ref()
+                .is_some_and(|p| p.cwd == job.cwd && p.deployment == job.deployment);
             ensure!(
-                expected.is_dir(),
+                deployment_unchanged || expected.is_dir(),
                 "active deployment release directory ({}) does not exist; re-apply or return to direct mode",
                 expected.display()
             );
-        } else if job.cwd.starts_with(&releases_root) {
+        } else if cleaned_cwd.starts_with(&releases_root) {
             let hint = previous
                 .as_ref()
                 .and_then(|p| p.deployment.as_ref())
@@ -563,6 +567,20 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write_json_atomically(path, value, true)
+}
+
+fn clean_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Remove a directory tree that may contain read-only (`0500`/`0400`) release files,

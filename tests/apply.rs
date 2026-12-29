@@ -1618,3 +1618,179 @@ fn prune_error_keeps_successful_run_ok_and_git_replace_and_amend_divergence_hand
     let list_text = String::from_utf8_lossy(&f.run(&["list"]).stdout).into_owned();
     assert!(list_text.contains("stale: diverged"), "got:\n{list_text}");
 }
+
+#[test]
+fn missing_release_still_allows_pause_and_continuous_missing_cwd_subdir_recovers_cleanly() {
+    let f = Fixture::new();
+    f.write(
+        "sub/daemon.py",
+        "import signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\nprint('alive', flush=True)\nwhile True:\n    time.sleep(0.1)\n",
+    );
+    f.commit("v1");
+
+    let mut settings = Settings::default();
+    settings.updates.automatic = false;
+    fs::create_dir_all(&f.home).unwrap();
+    write_json(&f.home.join("config.json"), &settings).unwrap();
+
+    // 1. One-shot job whose release directory is deleted can still be paused and rescheduled.
+    f.put_job(json!({
+        "id": "gone-rel",
+        "name": "Missing release job",
+        "purpose": "Pause and schedule edits must still work when release is missing",
+        "cwd": f.repo.join("sub"),
+        "target": {
+            "type": "command",
+            "argv": [python3(), "daemon.py"]
+        },
+        "schedule": {"type": "interval", "seconds": 60}
+    }));
+    let applied = f.json(&[
+        "apply",
+        "gone-rel",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "sub",
+        "--cwd-subdir",
+        "sub",
+    ]);
+    let rel_id = applied["release_id"].as_str().unwrap();
+    vardr::store::remove_readonly_tree(&f.home.join("releases/gone-rel").join(rel_id)).unwrap();
+
+    let paused = f.json(&["pause", "gone-rel"]);
+    assert_eq!(paused["enabled"], false);
+    let resched = f.json(&["schedule", "gone-rel", "--every", "120"]);
+    assert_eq!(resched["schedule"]["seconds"], 120);
+
+    // Also verify `..` traversal in cwd cannot bypass M5 check, and `..` in argv is rejected (Nit 2 & 4).
+    let mut dotdot_cwd = f.json(&["show", "gone-rel"]);
+    dotdot_cwd.as_object_mut().unwrap().remove("deployment");
+    dotdot_cwd["cwd"] = json!(f.home.join("jobs/../releases/gone-rel"));
+    assert!(!f.put_job_raw(dotdot_cwd).status.success());
+
+    f.put_job(json!({
+        "id": "dotdot-arg",
+        "name": "Dotdot arg",
+        "purpose": "Reject .. climbing above release root",
+        "cwd": f.repo.join("sub"),
+        "target": {
+            "type": "command",
+            "argv": [python3(), "daemon.py", ".."]
+        },
+        "schedule": {"type": "manual"}
+    }));
+    assert!(
+        !f.run(&[
+            "apply",
+            "dotdot-arg",
+            "--repo",
+            f.repo.to_str().unwrap(),
+            "--ref",
+            "main",
+            "--path",
+            "sub",
+        ])
+        .status
+        .success()
+    );
+
+    // 2. Running continuous job whose `cwd_subdir` is deleted: repair refuses without leaving
+    //    a `.staging-*` copy, `pause` succeeds, then `apply` repairs and `resume` starts it.
+    f.put_job(json!({
+        "id": "cont-fix",
+        "name": "Continuous recovery",
+        "purpose": "Pause then repair a continuous job with missing cwd_subdir",
+        "cwd": f.repo.join("sub"),
+        "target": {
+            "type": "command",
+            "argv": [python3(), "daemon.py"]
+        },
+        "schedule": {"type": "continuous"}
+    }));
+    let cont_applied = f.json(&[
+        "apply",
+        "cont-fix",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "sub",
+        "--cwd-subdir",
+        "sub",
+    ]);
+    let cont_cwd = PathBuf::from(cont_applied["cwd"].as_str().unwrap());
+
+    let mut scheduler = Command::new(env!("CARGO_BIN_EXE_vardr"))
+        .arg("--home")
+        .arg(&f.home)
+        .arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let wait_for_alive = || {
+        let deadline = Instant::now() + StdDuration::from_secs(12);
+        while Instant::now() < deadline {
+            let out = f.run(&["logs", "cont-fix"]);
+            if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("alive") {
+                return;
+            }
+            thread::sleep(StdDuration::from_millis(150));
+        }
+        panic!("timed out waiting for continuous job to log alive");
+    };
+    wait_for_alive();
+
+    // Delete `cwd_subdir` while the continuous process is running.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            cont_cwd.parent().unwrap(),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    vardr::store::remove_readonly_tree(&cont_cwd).unwrap();
+
+    // Repair refuses while running and leaves NO `.staging-*` leftover directory (Nit 1).
+    let refused = f.run(&["apply", "cont-fix"]);
+    assert!(!refused.status.success());
+    assert!(
+        !f.release_entries("cont-fix")
+            .iter()
+            .any(|name| name.starts_with(".staging-")),
+        "refused repair leaked staging dir: {:?}",
+        f.release_entries("cont-fix")
+    );
+
+    // Pause MUST succeed despite the missing `cwd_subdir`.
+    let paused_cont = f.json(&["pause", "cont-fix"]);
+    assert_eq!(paused_cont["enabled"], false);
+
+    // Wait for supervisor to stop the continuous process and release `run-cont-fix`.
+    let store = Store::open(f.home.canonicalize().unwrap()).unwrap();
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    while store.lock("run-cont-fix").is_err() && Instant::now() < deadline {
+        thread::sleep(StdDuration::from_millis(150));
+    }
+
+    // Repair now succeeds and `cwd_subdir` is restored.
+    let repaired = f.json(&["apply", "cont-fix"]);
+    assert_eq!(repaired["changed"], true);
+    assert!(cont_cwd.is_dir());
+
+    // Resume restarts the continuous job cleanly.
+    f.json(&["resume", "cont-fix"]);
+    wait_for_alive();
+
+    unsafe {
+        libc::kill(scheduler.id() as i32, libc::SIGTERM);
+    }
+    let _ = scheduler.wait();
+}
