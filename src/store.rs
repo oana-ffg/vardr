@@ -569,7 +569,7 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write_json_atomically(path, value, true)
 }
 
-fn clean_lexical(path: &Path) -> PathBuf {
+pub(crate) fn clean_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

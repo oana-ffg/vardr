@@ -12,7 +12,7 @@ use crate::{
         validate_rel_path, validate_release_id,
     },
     process,
-    store::{Store, read_json, reject_symlinks, remove_readonly_tree, write_json},
+    store::{Store, clean_lexical, read_json, reject_symlinks, remove_readonly_tree, write_json},
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -1602,20 +1602,6 @@ fn resolve_candidate(path: &Path) -> Option<PathBuf> {
         resolved.push(part);
     }
     Some(clean_lexical(&resolved))
-}
-
-fn clean_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 fn path_inside_deployed_subtrees(

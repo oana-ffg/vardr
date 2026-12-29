@@ -138,6 +138,18 @@ fn python3() -> &'static str {
     "/usr/bin/python3"
 }
 
+struct SchedulerGuard(std::process::Child);
+impl Drop for SchedulerGuard {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            unsafe {
+                libc::kill(self.0.id() as i32, libc::SIGTERM);
+            }
+            let _ = self.0.wait();
+        }
+    }
+}
+
 #[test]
 fn legacy_direct_run_mode_stays_unchanged_and_independent_of_snapshot_mode() {
     let f = Fixture::new();
@@ -1182,14 +1194,16 @@ fn continuous_job_restarts_and_prunes_old_releases_on_apply_and_rollback() {
         "scripts",
     ]);
 
-    let mut scheduler = Command::new(env!("CARGO_BIN_EXE_vardr"))
-        .arg("--home")
-        .arg(&f.home)
-        .arg("serve")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let _scheduler = SchedulerGuard(
+        Command::new(env!("CARGO_BIN_EXE_vardr"))
+            .arg("--home")
+            .arg(&f.home)
+            .arg("serve")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
 
     let wait_for_log = |needle: &str| {
         let deadline = Instant::now() + StdDuration::from_secs(12);
@@ -1238,11 +1252,6 @@ fn continuous_job_restarts_and_prunes_old_releases_on_apply_and_rollback() {
     // Rollback switches back to v2 -> supervisor restarts with v2.
     f.json(&["rollback", "svc"]);
     wait_for_log("daemon-v2");
-
-    unsafe {
-        libc::kill(scheduler.id() as i32, libc::SIGTERM);
-    }
-    let _ = scheduler.wait();
 }
 
 #[test]
@@ -1675,26 +1684,28 @@ fn missing_release_still_allows_pause_and_continuous_missing_cwd_subdir_recovers
         "id": "dotdot-arg",
         "name": "Dotdot arg",
         "purpose": "Reject .. climbing above release root",
-        "cwd": f.repo.join("sub"),
+        "cwd": f.repo,
         "target": {
             "type": "command",
-            "argv": [python3(), "daemon.py", ".."]
+            "argv": [python3(), "sub/daemon.py", ".."]
         },
         "schedule": {"type": "manual"}
     }));
+    let dotdot_out = f.run(&[
+        "apply",
+        "dotdot-arg",
+        "--repo",
+        f.repo.to_str().unwrap(),
+        "--ref",
+        "main",
+        "--path",
+        "sub",
+    ]);
+    assert!(!dotdot_out.status.success());
     assert!(
-        !f.run(&[
-            "apply",
-            "dotdot-arg",
-            "--repo",
-            f.repo.to_str().unwrap(),
-            "--ref",
-            "main",
-            "--path",
-            "sub",
-        ])
-        .status
-        .success()
+        String::from_utf8_lossy(&dotdot_out.stderr).contains("argv[2]"),
+        "expected argv[2] rejection for .., got: {}",
+        String::from_utf8_lossy(&dotdot_out.stderr)
     );
 
     // 2. Running continuous job whose `cwd_subdir` is deleted: repair refuses without leaving
@@ -1724,14 +1735,16 @@ fn missing_release_still_allows_pause_and_continuous_missing_cwd_subdir_recovers
     ]);
     let cont_cwd = PathBuf::from(cont_applied["cwd"].as_str().unwrap());
 
-    let mut scheduler = Command::new(env!("CARGO_BIN_EXE_vardr"))
-        .arg("--home")
-        .arg(&f.home)
-        .arg("serve")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let _scheduler = SchedulerGuard(
+        Command::new(env!("CARGO_BIN_EXE_vardr"))
+            .arg("--home")
+            .arg(&f.home)
+            .arg("serve")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
 
     let wait_for_alive = || {
         let deadline = Instant::now() + StdDuration::from_secs(12);
@@ -1788,9 +1801,4 @@ fn missing_release_still_allows_pause_and_continuous_missing_cwd_subdir_recovers
     // Resume restarts the continuous job cleanly.
     f.json(&["resume", "cont-fix"]);
     wait_for_alive();
-
-    unsafe {
-        libc::kill(scheduler.id() as i32, libc::SIGTERM);
-    }
-    let _ = scheduler.wait();
 }
