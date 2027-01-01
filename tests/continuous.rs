@@ -125,7 +125,12 @@ fn latest(home: &Home, id: &str) -> Option<Run> {
 }
 
 fn is_running(home: &Home, id: &str) -> bool {
-    latest(home, id).is_some_and(|run| run.status == "running") && home.logs(id).contains("started")
+    if !latest(home, id).is_some_and(|run| run.status == "running") {
+        return false;
+    }
+    // `logs` falls back to an earlier run before the new process creates its log file.
+    let logs = home.logs(id);
+    !logs.starts_with("Showing run ") && logs.contains("started ")
 }
 
 fn stopped_because(home: &Home, id: &str, reason: &str) -> bool {

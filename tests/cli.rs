@@ -139,7 +139,15 @@ fn t3_dispatch(lose_receipt: bool, gopass: bool) {
     } else {
         target["authorization_env"] = json!("VARDR_TEST_T3_AUTH");
     }
-    std::fs::write(&fixture,serde_json::to_vec(&json!({"id":"t3-test","name":"T3 test","purpose":"Verify real MCP HTTP wire handling against a local fixture","cwd":temp.path(),"target":target,"prompt":"Read-only test","schedule":{"type":"manual"}})).unwrap()).unwrap();
+    let sentinel = temp.path().join("investigated");
+    std::fs::write(&fixture,serde_json::to_vec(&json!({
+        "id":"t3-test","name":"T3 test","purpose":"Verify real MCP HTTP wire handling against a local fixture",
+        "cwd":temp.path(),"target":target,"prompt":"Read-only test","schedule":{"type":"manual"},
+        "investigation":{
+            "enabled":true,"cooldown_seconds":0,"timeout_seconds":10,
+            "target":{"type":"command","argv":["/bin/sh","-c","touch \"$SENTINEL\""],"env":{"SENTINEL":sentinel}}
+        }
+    })).unwrap()).unwrap();
     assert!(
         Command::new(bin())
             .arg("--home")
@@ -180,11 +188,14 @@ fn t3_dispatch(lose_receipt: bool, gopass: bool) {
             "dispatched"
         }
     );
-    if lose_receipt {
-        assert!(result["investigation"].is_null());
-    } else {
+    assert!(result["investigation"].is_null());
+    if !lose_receipt {
         assert_eq!(result["remote"]["threadId"], "test-thread");
     }
+    assert!(
+        !sentinel.exists(),
+        "dispatched and dispatch_unknown runs must never invoke an investigator"
+    );
     thread.join().unwrap();
 }
 
@@ -809,4 +820,90 @@ fn status_lists_overdue_jobs_without_a_scheduler() {
     assert_eq!(after["overdue"], json!([]));
     assert_eq!(after["unchecked"], json!({}));
     assert_eq!(store.runs("late").unwrap().len(), 1);
+}
+
+#[test]
+fn cli_investigate_toggle_keeps_investigations_opt_in_and_non_recursive() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("data");
+    let count = temp.path().join("inv-count");
+    let fixture = temp.path().join("job.json");
+    std::fs::write(
+        &fixture,
+        serde_json::to_vec(&json!({
+            "id": "inv-test",
+            "name": "Investigation toggle test",
+            "purpose": "Verify opt-in and non-recursive failure investigation",
+            "cwd": temp.path(),
+            "target": {"type": "command", "argv": ["/bin/sh", "-c", "echo boom; exit 4"]},
+            "schedule": {"type": "manual"},
+            "investigation": {
+                "enabled": false,
+                "cooldown_seconds": 0,
+                "timeout_seconds": 10,
+                "target": {
+                    "type": "command",
+                    "argv": ["/bin/sh", "-c", "printf x >> \"$COUNT\"; echo inv-failed; exit 9"],
+                    "env": {"COUNT": count}
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(bin())
+            .arg("--home")
+            .arg(&home)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(invoke(&["put", fixture.to_str().unwrap()]).status.success());
+
+    // Configured but disabled: failure does not launch an investigator.
+    let disabled_run = invoke(&["run", "inv-test"]);
+    assert!(!disabled_run.status.success());
+    let run: Value = serde_json::from_slice(&disabled_run.stdout).unwrap();
+    assert_eq!(run["status"], "failed");
+    assert!(run["investigation"].is_null());
+    assert!(!count.exists());
+
+    // Enable via CLI; a failing investigator is recorded separately and never recurses.
+    let enabled = invoke(&["investigate", "inv-test", "--enabled", "true"]);
+    assert!(enabled.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&enabled.stdout).unwrap()["investigation"]["enabled"],
+        true
+    );
+    let investigated_run = invoke(&["run", "inv-test"]);
+    assert!(!investigated_run.status.success());
+    let run: Value = serde_json::from_slice(&investigated_run.stdout).unwrap();
+    assert_eq!(run["status"], "failed");
+    assert!(run["error"].as_str().unwrap().contains("exit status: 4"));
+    assert_eq!(run["investigation"]["status"], "failed");
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+    let inv_logs = invoke(&["logs", "inv-test", "--investigation"]);
+    assert!(inv_logs.status.success());
+    assert!(
+        serde_json::from_slice::<Value>(&inv_logs.stdout).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("inv-failed")
+    );
+
+    // Disable again via CLI: subsequent failures skip investigation.
+    let disabled = invoke(&["investigate", "inv-test", "--enabled", "false"]);
+    assert!(disabled.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&disabled.stdout).unwrap()["investigation"]["enabled"],
+        false
+    );
+    let skipped_run = invoke(&["run", "inv-test"]);
+    assert!(!skipped_run.status.success());
+    let run: Value = serde_json::from_slice(&skipped_run.stdout).unwrap();
+    assert_eq!(run["status"], "failed");
+    assert!(run["investigation"].is_null());
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
 }
