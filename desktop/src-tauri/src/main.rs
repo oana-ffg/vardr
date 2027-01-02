@@ -509,10 +509,11 @@ fn main() {
     // An interactive launch focuses its window itself; others must not take focus.
     #[cfg(target_os = "macos")]
     let builder = builder.activate_ignoring_other_apps(false);
+    // Single-instance must be registered first so a second launch exits before other plugins run.
+    let builder = builder.plugin(single_instance_plugin());
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_dialog::init());
     let app = builder
-        .plugin(single_instance_plugin())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             if has_argument(INSTALL_UPDATE) {

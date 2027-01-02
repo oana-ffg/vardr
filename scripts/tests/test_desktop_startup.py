@@ -45,6 +45,7 @@ class _RusageInfoV0(Structure):
         ("ri_resident_size", c_uint64),
         ("ri_phys_footprint", c_uint64),
         ("ri_proc_start_abstime", c_uint64),
+        ("ri_proc_exit_abstime", c_uint64),
     ]
 
 

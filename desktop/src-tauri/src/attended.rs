@@ -150,7 +150,8 @@ fn perform_on_main_run_loop(
     };
     let action = Mutex::new(Some(action));
     let block = block2::RcBlock::new(move || {
-        if let Some(action) = action.lock().unwrap().take() {
+        let taken = action.lock().unwrap().take();
+        if let Some(action) = taken {
             action();
         }
     });
