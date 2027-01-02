@@ -139,9 +139,9 @@ fn offer_migration(app: &AppHandle) -> Result<()> {
                         let jobs: Vec<_> = migrated.reported.iter().map(|failure| failure.job.as_str()).collect();
                         app.alert(format!("Vardr's data moved. Before stopping, the scheduler had reported errors for {}; their last scheduled runs may not have happened. Details are kept in {}.", jobs.join(", "), migrated.home.join(migration::REPORTED).display()))
                             .title("Move Vardr data")
-                            .show_attended(move |_| handle.restart());
+                            .show_attended(move |_| handle.request_restart());
                     }
-                    Ok(_) => app.restart(),
+                    Ok(_) => app.request_restart(),
                     Err(error) => {
                         let handle = app.clone();
                         app.alert(format!("Could not move Vardr's data: {error:#}"))

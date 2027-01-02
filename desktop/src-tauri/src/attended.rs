@@ -1,10 +1,12 @@
 //! What an unattended restart must not cut short: an alert waiting for its answer, or
 //! work the user started from one.
 //!
-//! On macOS, alerts are presented in-process with `NSAlert` (as a sheet on a visible,
-//! non-miniaturized main window, or as a standalone app-modal alert when windowless or
-//! hidden) so they always belong to this process and close with it instead of outliving
-//! termination in `UserNotificationCenter`.
+//! On macOS, alerts are presented in-process with `NSAlert` on the main `CFRunLoop`
+//! outside tao's event callback (as a sheet on a visible, non-miniaturized main window,
+//! or as a standalone app-modal alert when windowless or hidden). That way alerts always
+//! belong to this process, close with it instead of outliving termination in
+//! `UserNotificationCenter`, do not spin tao's wake-up timer, and do not deadlock
+//! `NSApplication::terminate:`.
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -122,18 +124,29 @@ impl PendingAnswer {
 
 #[cfg(target_os = "macos")]
 fn show_macos(spec: Alert, pending: PendingAnswer) {
-    let app = spec.app.clone();
-    // Dispatch through the async runtime first so `run_on_main_thread` always queues onto
-    // tao's event loop instead of running inline inside `setup` or an event handler.
-    tauri::async_runtime::spawn(async move {
-        let on_main = pending.clone();
-        if app
-            .run_on_main_thread(move || present_macos(spec, on_main))
-            .is_err()
-        {
-            pending.finish(false);
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
+
+    let Some(main) = CFRunLoop::main() else {
+        pending.finish(false);
+        return;
+    };
+    let Some(mode) = (unsafe { kCFRunLoopDefaultMode }) else {
+        pending.finish(false);
+        return;
+    };
+    let state = Mutex::new(Some((spec, pending)));
+    let block = block2::RcBlock::new(move || {
+        let taken = state.lock().unwrap().take();
+        if let Some((spec, pending)) = taken {
+            present_macos(spec, pending);
         }
     });
+    // SAFETY: `CFRunLoopPerformBlock` is thread-safe, copies `block`, and runs it on the
+    // main run loop outside tao's event callback (so `runModal()` neither holds tao's
+    // callback mutex across `terminate:` nor keeps tao's wake-up timer spinning). Using
+    // `kCFRunLoopDefaultMode` also defers a queued modal until an active modal finishes.
+    unsafe { main.perform_block(Some(mode.as_ref()), Some(&block)) };
+    main.wake_up();
 }
 
 #[cfg(target_os = "macos")]
@@ -150,10 +163,12 @@ fn present_macos(spec: Alert, pending: PendingAnswer) {
     alert.setAlertStyle(NSAlertStyle::Informational);
     alert.setMessageText(&NSString::from_str(&spec.title));
     alert.setInformativeText(&NSString::from_str(&spec.message));
-    let labels = spec.buttons.labels();
-    for (index, label) in labels.iter().enumerate() {
+    let mut primary_button = None;
+    for (index, label) in spec.buttons.labels().iter().enumerate() {
         let button = alert.addButtonWithTitle(&NSString::from_str(label));
-        if index == 1 {
+        if index == 0 {
+            primary_button = Some(button);
+        } else if index == 1 {
             // Ensure Escape dismisses custom two-button prompts (e.g. Move / Quit) as false.
             button.setKeyEquivalent(&NSString::from_str("\u{1b}"));
         }
@@ -168,9 +183,98 @@ fn present_macos(spec: Alert, pending: PendingAnswer) {
         });
         alert.beginSheetModalForWindow_completionHandler(&ns_window, Some(&completion));
     } else {
+        let _dev_control = dev_alert_control(&spec.app, primary_button);
         let response = alert.runModal();
+        drop(_dev_control);
         pending.finish(confirmed_response(response));
     }
+}
+
+/// Dev-only (`Vardr Dev` with `VARDR_DEV_ALERT_CONTROL=1`) stdin hook so packaged macOS
+/// startup tests can deterministically click the open alert's primary button or invoke
+/// `NSApplication::terminate:` without Accessibility/Automation prompts. Never active in
+/// production (`com.firefungames.vardr`) builds.
+#[cfg(target_os = "macos")]
+fn dev_alert_control(
+    app: &AppHandle,
+    primary_button: Option<objc2::rc::Retained<objc2_app_kit::NSButton>>,
+) -> Option<DevButtonGuard> {
+    use std::{io::BufRead, sync::Once};
+
+    if crate::release_build(app)
+        || std::env::var_os("VARDR_DEV_ALERT_CONTROL").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return None;
+    }
+
+    static LISTENER: Once = Once::new();
+    LISTENER.call_once(|| {
+        std::thread::spawn(|| {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                match line.trim() {
+                    "click" => run_in_common_modes(|| {
+                        let button = DEV_PRIMARY_BUTTON.with(|slot| slot.borrow().clone());
+                        if let Some(button) = button {
+                            // SAFETY: Invoking the alert's primary button on the main thread
+                            // matches clicking it in AppKit.
+                            unsafe { button.performClick(None) };
+                        }
+                    }),
+                    "terminate" => run_in_common_modes(|| {
+                        if let Some(mtm) = objc2::MainThreadMarker::new() {
+                            objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None);
+                        }
+                    }),
+                    _ => {}
+                }
+            }
+        });
+    });
+
+    DEV_PRIMARY_BUTTON.with(|slot| {
+        *slot.borrow_mut() = primary_button;
+    });
+    Some(DevButtonGuard)
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static DEV_PRIMARY_BUTTON: std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSButton>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+struct DevButtonGuard;
+
+#[cfg(target_os = "macos")]
+impl Drop for DevButtonGuard {
+    fn drop(&mut self) {
+        DEV_PRIMARY_BUTTON.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_in_common_modes(action: impl FnOnce() + Send + 'static) {
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopCommonModes};
+
+    let Some(main) = CFRunLoop::main() else {
+        return;
+    };
+    let Some(mode) = (unsafe { kCFRunLoopCommonModes }) else {
+        return;
+    };
+    let action = Mutex::new(Some(action));
+    let block = block2::RcBlock::new(move || {
+        if let Some(action) = action.lock().unwrap().take() {
+            action();
+        }
+    });
+    // SAFETY: `CFRunLoopPerformBlock` is thread-safe; `kCFRunLoopCommonModes` includes
+    // `NSModalPanelRunLoopMode`, so the test action runs while `NSAlert::runModal()` is open.
+    unsafe { main.perform_block(Some(mode.as_ref()), Some(&block)) };
+    main.wake_up();
 }
 
 #[cfg(target_os = "macos")]
