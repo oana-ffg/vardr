@@ -4818,12 +4818,14 @@ name = "vardr-desktop"
 version = "0.10.1"
 dependencies = [
  "anyhow",
+ "block2",
  "chrono",
  "directories",
  "flate2",
  "libc",
  "objc2",
  "objc2-app-kit",
+ "objc2-foundation",
  "semver",
  "serde_json",
  "tar",

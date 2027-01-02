@@ -5,7 +5,7 @@ mod macos_update;
 mod update_timer;
 
 use anyhow::{Context, Result};
-use attended::{Hold, ShowAttended};
+use attended::{AlertExt, Buttons, Hold};
 use std::{
     path::PathBuf,
     sync::{
@@ -19,7 +19,6 @@ use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     webview::NewWindowResponse,
 };
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use vardr::{
     desktop_app::{DesktopApp, INSTALL_UPDATE},
     migration, process, service,
@@ -122,11 +121,9 @@ fn offer_migration(app: &AppHandle) -> Result<()> {
         "Vardr Dev cannot migrate Vardr data; use the installed Vardr app"
     );
     let app = app.clone();
-    app.clone()
-        .dialog()
-        .message("This version of Vardr moves its data and scheduler to a new signed identity. Your automations, history, schedules and settings are kept. If a scheduled job is running, Vardr asks you to try again once it finishes.\n\nmacOS will ask again for permissions such as Full Disk Access and Automation.")
+    app.alert("This version of Vardr moves its data and scheduler to a new signed identity. Your automations, history, schedules and settings are kept. If a scheduled job is running, Vardr asks you to try again once it finishes.\n\nmacOS will ask again for permissions such as Full Disk Access and Automation.")
         .title("Move Vardr data")
-        .buttons(MessageDialogButtons::OkCancelCustom("Move".into(), "Quit".into()))
+        .buttons(Buttons::OkCancelCustom("Move".into(), "Quit".into()))
         .show_attended(move |confirmed| {
             if !confirmed {
                 app.exit(0);
@@ -140,16 +137,14 @@ fn offer_migration(app: &AppHandle) -> Result<()> {
                     Ok(migrated) if !migrated.reported.is_empty() => {
                         let handle = app.clone();
                         let jobs: Vec<_> = migrated.reported.iter().map(|failure| failure.job.as_str()).collect();
-                        app.dialog()
-                            .message(format!("Vardr's data moved. Before stopping, the scheduler had reported errors for {}; their last scheduled runs may not have happened. Details are kept in {}.", jobs.join(", "), migrated.home.join(migration::REPORTED).display()))
+                        app.alert(format!("Vardr's data moved. Before stopping, the scheduler had reported errors for {}; their last scheduled runs may not have happened. Details are kept in {}.", jobs.join(", "), migrated.home.join(migration::REPORTED).display()))
                             .title("Move Vardr data")
                             .show_attended(move |_| handle.restart());
                     }
                     Ok(_) => app.restart(),
                     Err(error) => {
                         let handle = app.clone();
-                        app.dialog()
-                            .message(format!("Could not move Vardr's data: {error:#}"))
+                        app.alert(format!("Could not move Vardr's data: {error:#}"))
                             .title("Move Vardr data")
                             .show_attended(move |_| handle.exit(0));
                     }
@@ -281,8 +276,7 @@ fn menu_action(app: &AppHandle, id: &str) {
             if let Ok(checked) = item.is_checked() {
                 let _ = item.set_checked(!checked);
             }
-            app.dialog()
-                .message(format!("Could not save this setting: {error:#}"))
+            app.alert(format!("Could not save this setting: {error:#}"))
                 .show_attended(|_| {});
         }
         return;
@@ -292,8 +286,7 @@ fn menu_action(app: &AppHandle, id: &str) {
             .arg(&desktop.store.root)
             .spawn()
         {
-            app.dialog()
-                .message(format!("Could not open the data folder: {error}"))
+            app.alert(format!("Could not open the data folder: {error}"))
                 .show_attended(|_| {});
         }
         return;
@@ -321,8 +314,7 @@ fn menu_action(app: &AppHandle, id: &str) {
             Ok(())
         })();
         if let Err(error) = result {
-            app.dialog()
-                .message(format!("Could not copy the CLI command: {error:#}"))
+            app.alert(format!("Could not copy the CLI command: {error:#}"))
                 .show_attended(|_| {});
         }
         return;
@@ -337,11 +329,9 @@ fn menu_action(app: &AppHandle, id: &str) {
         "Stop Vardr’s scheduler and remove its login service? Active scheduled jobs will be interrupted. Your definitions and history will be kept."
     };
     let app = app.clone();
-    app.clone()
-        .dialog()
-        .message(question)
+    app.alert(question)
         .title("Vardr scheduler")
-        .buttons(MessageDialogButtons::OkCancel)
+        .buttons(Buttons::OkCancel)
         .show_attended(move |confirmed| {
             if !confirmed {
                 return;
@@ -355,8 +345,7 @@ fn menu_action(app: &AppHandle, id: &str) {
                     service::remove(&state.store)
                 };
                 if let Err(error) = result {
-                    app.dialog()
-                        .message(format!("Could not change the scheduler: {error:#}"))
+                    app.alert(format!("Could not change the scheduler: {error:#}"))
                         .title("Vardr scheduler")
                         .show_attended(|_| {});
                 }
@@ -428,8 +417,7 @@ fn setup_desktop(app: &mut tauri::App) -> Result<()> {
                     .is_ok_and(|status| status.success())
             {
                 browser_handle
-                    .dialog()
-                    .message(format!(
+                    .alert(format!(
                         "Could not open GitHub Issues in your browser.\n\n{ISSUE_TRACKER_URL}"
                     ))
                     .title("Vardr")
@@ -450,8 +438,7 @@ fn setup_desktop(app: &mut tauri::App) -> Result<()> {
     let server = std::thread::spawn(move || {
         if let Err(error) = dashboard.run(&local) {
             handle
-                .dialog()
-                .message(format!("Vardr’s dashboard stopped: {error:#}"))
+                .alert(format!("Vardr’s dashboard stopped: {error:#}"))
                 .title("Vardr")
                 .show_attended(|_| {});
         }
@@ -522,9 +509,10 @@ fn main() {
     // An interactive launch focuses its window itself; others must not take focus.
     #[cfg(target_os = "macos")]
     let builder = builder.activate_ignoring_other_apps(false);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_dialog::init());
     let app = builder
         .plugin(single_instance_plugin())
-        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             if has_argument(INSTALL_UPDATE) {
@@ -540,10 +528,10 @@ fn main() {
                 let message = format!("Could not open Vardr: {error:#}");
                 eprintln!("{message}");
                 let handle = app.handle().clone();
-                app.dialog()
-                    .message(message)
+                handle
+                    .alert(message)
                     .title("Vardr could not start")
-                    .buttons(MessageDialogButtons::OkCustom("Quit".into()))
+                    .buttons(Buttons::OkCustom("Quit".into()))
                     .show_attended(move |_| handle.exit(1));
             }
             Ok(())
@@ -562,7 +550,9 @@ fn main() {
             let Some(desktop) = app.try_state::<Desktop>() else {
                 if MIGRATING.load(Ordering::Relaxed) {
                     api.prevent_exit();
-                    app.dialog().message("Vardr is moving its data. It quits or restarts when finished.").title("Move Vardr data").show_attended(|_| {});
+                    app.alert("Vardr is moving its data. It quits or restarts when finished.")
+                        .title("Move Vardr data")
+                        .show_attended(|_| {});
                 }
                 return;
             };
@@ -571,18 +561,47 @@ fn main() {
                 // in one step, so ending early leaves a complete app.
                 return;
             }
-            let mut lifecycle = desktop.lifecycle.lock().unwrap();
-            if *lifecycle == Lifecycle::Installing {
-                api.prevent_exit();
-                app.dialog().message("An app update is being installed. Please quit once it finishes.").title("Vardr update").show_attended(|_| {});
-            } else if desktop.activity.load(Ordering::Relaxed) > 0 && !process::STOP.load(Ordering::Relaxed) {
-                api.prevent_exit();
-                let handle = app.clone();
-                app.dialog().message("A manually started job is still running. Quit and interrupt it? Scheduled jobs run independently and will continue.").title("Quit Vardr?").buttons(MessageDialogButtons::OkCancel).show_attended(move |confirmed| {
-                    if confirmed { process::STOP.store(true, Ordering::Relaxed); handle.exit(0); }
-                });
-            } else {
-                *lifecycle = Lifecycle::Closing;
+            enum ExitAction {
+                Allow,
+                Installing,
+                ConfirmInterrupt,
+            }
+            let action = {
+                let mut lifecycle = desktop.lifecycle.lock().unwrap();
+                if *lifecycle == Lifecycle::Installing {
+                    ExitAction::Installing
+                } else if desktop.activity.load(Ordering::Relaxed) > 0
+                    && !process::STOP.load(Ordering::Relaxed)
+                {
+                    ExitAction::ConfirmInterrupt
+                } else {
+                    *lifecycle = Lifecycle::Closing;
+                    ExitAction::Allow
+                }
+            };
+            match action {
+                ExitAction::Allow => {}
+                ExitAction::Installing => {
+                    api.prevent_exit();
+                    app.alert(
+                        "An app update is being installed. Please quit once it finishes.",
+                    )
+                    .title("Vardr update")
+                    .show_attended(|_| {});
+                }
+                ExitAction::ConfirmInterrupt => {
+                    api.prevent_exit();
+                    let handle = app.clone();
+                    app.alert("A manually started job is still running. Quit and interrupt it? Scheduled jobs run independently and will continue.")
+                        .title("Quit Vardr?")
+                        .buttons(Buttons::OkCancel)
+                        .show_attended(move |confirmed| {
+                            if confirmed {
+                                process::STOP.store(true, Ordering::Relaxed);
+                                handle.exit(0);
+                            }
+                        });
+                }
             }
         }
         RunEvent::Exit => {
