@@ -5,7 +5,6 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use tauri::{AppHandle, Manager};
-use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_updater::UpdaterExt;
 use vardr::{
     desktop_app::{self, DesktopApp},
@@ -16,7 +15,7 @@ use vardr::{
 
 use crate::{
     Desktop, Lifecycle,
-    attended::{self, ShowAttended},
+    attended::{self, AlertExt},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -44,8 +43,7 @@ pub fn check(app: AppHandle, trigger: Trigger) {
         if let Err(error) = result
             && trigger == Trigger::Menu
         {
-            app.dialog()
-                .message(format!("Could not update Vardr: {error:#}"))
+            app.alert(format!("Could not update Vardr: {error:#}"))
                 .title("Vardr update")
                 .show_attended(|_| {});
         }
@@ -112,10 +110,10 @@ async fn perform(app: &AppHandle, trigger: Trigger) -> Result<()> {
                 }
                 desktop.restart_pending.store(true, Ordering::Relaxed);
                 if manual {
-                    app.dialog().message(format!("Vardr {} is installed. Quit and reopen Vardr to use it. Your scheduler continues independently.", update.version)).title("Vardr updated").show_attended(|_| {});
+                    app.alert(format!("Vardr {} is installed. Quit and reopen Vardr to use it. Your scheduler continues independently.", update.version)).title("Vardr updated").show_attended(|_| {});
                 }
             }
-            None if manual => app.dialog().message("You have the latest version of Vardr.").title("Vardr update").show_attended(|_| {}),
+            None if manual => app.alert("You have the latest version of Vardr.").title("Vardr update").show_attended(|_| {}),
             None => {}
         }
         Ok(())
