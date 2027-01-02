@@ -1,6 +1,18 @@
 """Exercise the real macOS launch callback after packaging the desktop app."""
 import ctypes
-from ctypes import Structure, byref, c_bool, c_char_p, c_int, c_int64, c_long, c_uint32, c_uint64, c_uint8, c_void_p
+from ctypes import (
+    Structure,
+    byref,
+    c_bool,
+    c_char_p,
+    c_int,
+    c_int64,
+    c_long,
+    c_uint32,
+    c_uint64,
+    c_uint8,
+    c_void_p,
+)
 import os
 from pathlib import Path
 import subprocess
@@ -148,7 +160,7 @@ class DesktopStartup(unittest.TestCase):
             f"orphaned UserNotificationCenter alert left behind: {after_notifications}",
         )
 
-    def test_invalid_data_directory_reports_error_without_aborting(self):
+    def _run_startup_alert_test(self, on_presented, expected_returncode):
         before_notifications = user_notification_windows(onscreen_windows())
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory) / "not-a-directory"
@@ -181,100 +193,63 @@ class DesktopStartup(unittest.TestCase):
                         if app.poll() is None:
                             _, error = stop(app)
                             self.fail(
-                                f"startup error alert was neither presented in-process nor exited "
-                                f"within {STARTUP_TIMEOUT_SECONDS}s: {error}"
+                                f"startup error alert was not presented in-process within "
+                                f"{STARTUP_TIMEOUT_SECONDS}s: {error}"
                             )
                         _, error = app.communicate(timeout=EXIT_TIMEOUT_SECONDS)
-                    else:
-                        # An open windowless alert must stay idle, not spin tao's wake-up timer.
-                        cpu_before = process_cpu_seconds(app.pid)
-                        time.sleep(CPU_SAMPLE_SECONDS)
-                        self.assertIsNone(app.poll(), "alert closed unexpectedly during idle check")
-                        cpu_delta = process_cpu_seconds(app.pid) - cpu_before
-                        self.assertLess(
-                            cpu_delta,
-                            MAX_IDLE_CPU_SECONDS,
-                            f"open startup alert burned {cpu_delta:.3f}s CPU in "
-                            f"{CPU_SAMPLE_SECONDS:.1f}s",
+                        self.fail(
+                            f"app exited with status {app.returncode} without presenting an "
+                            f"in-process startup alert: {error}"
                         )
-                        try:
-                            _, error = app.communicate("click\n", timeout=EXIT_TIMEOUT_SECONDS)
-                        except subprocess.TimeoutExpired:
-                            _, error = stop(app)
-                            self.fail(
-                                f"clicking Quit on the startup alert did not exit within "
-                                f"{EXIT_TIMEOUT_SECONDS}s: {error}"
-                            )
+                    error = on_presented(app)
                 finally:
                     if app.poll() is None:
                         stop(app)
 
-                self.assertEqual(app.returncode, 1, error)
+                self.assertEqual(app.returncode, expected_returncode, error)
                 self._assert_no_leftover_windows(app.pid, before_notifications)
 
             self.assertIn("Could not open Vardr", error)
             self.assertIn(str(home), error)
             self.assertNotIn("panicked", error)
             self.assertEqual(home.read_text(), "This regular file must be preserved.\n")
+
+    def test_invalid_data_directory_reports_error_without_aborting(self):
+        def check_idle_and_click_quit(app):
+            # An open windowless alert must stay idle, not spin tao's wake-up timer.
+            cpu_before = process_cpu_seconds(app.pid)
+            time.sleep(CPU_SAMPLE_SECONDS)
+            self.assertIsNone(app.poll(), "alert closed unexpectedly during idle check")
+            cpu_delta = process_cpu_seconds(app.pid) - cpu_before
+            self.assertLess(
+                cpu_delta,
+                MAX_IDLE_CPU_SECONDS,
+                f"open startup alert burned {cpu_delta:.3f}s CPU in {CPU_SAMPLE_SECONDS:.1f}s",
+            )
+            try:
+                _, error = app.communicate("click\n", timeout=EXIT_TIMEOUT_SECONDS)
+                return error
+            except subprocess.TimeoutExpired:
+                _, error = stop(app)
+                self.fail(
+                    f"clicking Quit on the startup alert did not exit within "
+                    f"{EXIT_TIMEOUT_SECONDS}s: {error}"
+                )
+
+        self._run_startup_alert_test(check_idle_and_click_quit, expected_returncode=1)
 
     def test_invalid_data_directory_quits_cleanly_on_app_terminate(self):
-        before_notifications = user_notification_windows(onscreen_windows())
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory) / "not-a-directory"
-            home.write_text("This regular file must be preserved.\n")
-            environment = dict(
-                os.environ,
-                VARDR_HOME=str(home),
-                RUST_BACKTRACE="1",
-                VARDR_DEV_ALERT_CONTROL="1",
-            )
-            with subprocess.Popen(
-                [os.environ["VARDR_DESKTOP_BINARY"]],
-                env=environment,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-            ) as app:
-                try:
-                    presented, new_notifications = self._wait_for_alert_window(
-                        app, before_notifications
-                    )
-                    if new_notifications:
-                        _, error = stop(app)
-                        self.fail(
-                            "startup error must not use out-of-process UserNotificationCenter "
-                            f"alerts: {new_notifications} ({error})"
-                        )
-                    if not presented:
-                        if app.poll() is None:
-                            _, error = stop(app)
-                            self.fail(
-                                f"startup error alert was neither presented in-process nor exited "
-                                f"within {STARTUP_TIMEOUT_SECONDS}s: {error}"
-                            )
-                        _, error = app.communicate(timeout=EXIT_TIMEOUT_SECONDS)
-                        self.assertEqual(app.returncode, 1, error)
-                    else:
-                        try:
-                            _, error = app.communicate("terminate\n", timeout=EXIT_TIMEOUT_SECONDS)
-                        except subprocess.TimeoutExpired:
-                            _, error = stop(app)
-                            self.fail(
-                                f"NSApplication::terminate: hung while startup alert was open: "
-                                f"{error}"
-                            )
-                        self.assertEqual(app.returncode, 0, error)
-                finally:
-                    if app.poll() is None:
-                        stop(app)
+        def send_app_terminate(app):
+            try:
+                _, error = app.communicate("terminate\n", timeout=EXIT_TIMEOUT_SECONDS)
+                return error
+            except subprocess.TimeoutExpired:
+                _, error = stop(app)
+                self.fail(
+                    f"NSApplication::terminate: hung while startup alert was open: {error}"
+                )
 
-                self._assert_no_leftover_windows(app.pid, before_notifications)
-
-            self.assertIn("Could not open Vardr", error)
-            self.assertIn(str(home), error)
-            self.assertNotIn("panicked", error)
-            self.assertEqual(home.read_text(), "This regular file must be preserved.\n")
+        self._run_startup_alert_test(send_app_terminate, expected_returncode=0)
 
 
 def stop(app):
